@@ -54,6 +54,7 @@
 #include "SciLexer.h"
 #include "ILexer.h"
 #include "Lexilla.h"
+#include "anim.hpp"
 #include "findbar.hpp"
 #include "palette.hpp"
 #include "quickpick.hpp"
@@ -375,6 +376,105 @@ constexpr UINT_PTR kGraphHoverTimer = 57;
 constexpr UINT_PTR kDeferredLspTimer = 71;
 constexpr UINT_PTR kDeferredRevealTimer = 72;
 constexpr UINT_PTR kDeferredPostSwitchTimer = 73;
+constexpr UINT_PTR kUiAnimTimer = 74;
+constexpr UINT_PTR kScrollbarFadeDelayTimer = 75;
+
+// Lightweight UI animation state (driven on demand by kUiAnimTimer, killed when idle).
+bool g_uiAnimTimerActive = false;
+nc::Tween g_animActivitySlot;
+int g_animLastActivity = -1;
+int g_animHoverActivityIdx = -1;
+int g_animPrevHoverActivityIdx = -1;
+nc::Tween g_animActivityHover;
+nc::Tween g_animActivityPrevHover;
+
+int g_animHoverTabIdx = -1;
+int g_animPrevHoverTabIdx = -1;
+nc::Tween g_animTabHover;
+nc::Tween g_animTabPrevHover;
+nc::Tween g_animTabCloseHover;
+
+int g_animHoverTitleActionIdx = -1;
+nc::Tween g_animTitleActionHover;
+int g_animHoverNavActionIdx = -1;
+nc::Tween g_animNavActionHover;
+
+nc::Tween g_animScrollOpacity;   // 0.40 resting -> 1.0 active/hovered/scrolled
+nc::Tween g_animScrollHover;     // 0.0 slider -> 1.0 sliderHover
+bool g_animScrollInit = false;
+
+nc::SmoothScrollState g_smoothScroll;
+HWND g_smoothScrollEditor = nullptr;
+
+inline void ensureUiAnimTimer() {
+    if (!g_main || g_uiAnimTimerActive) return;
+    if (!nc::animationsEnabled()) return;
+    SetTimer(g_main, kUiAnimTimer, 16, nullptr);
+    g_uiAnimTimerActive = true;
+}
+
+inline void ensureScrollAnimInit() {
+    if (g_animScrollInit) return;
+    g_animScrollInit = true;
+    g_animScrollOpacity.snap(0.45f);
+    g_animScrollHover.snap(0.0f);
+}
+
+inline void wakeEditorScrollbar(bool hovered, bool keepVisible = false) {
+    ensureScrollAnimInit();
+    const uint64_t now = GetTickCount64();
+    g_animScrollOpacity.start(1.0f, 100, now);
+    g_animScrollHover.start(hovered ? 1.0f : 0.0f, 90, now);
+    ensureUiAnimTimer();
+    if (g_main) {
+        KillTimer(g_main, kScrollbarFadeDelayTimer);
+        if (!hovered && !keepVisible) {
+            SetTimer(g_main, kScrollbarFadeDelayTimer, 600, nullptr);
+        }
+    }
+}
+
+inline void startTabHoverAnim(int newHover, bool newCloseHover, int oldHover, bool oldCloseHover) {
+    const uint64_t now = GetTickCount64();
+    if (newHover != oldHover) {
+        if (oldHover >= 0) {
+            g_animPrevHoverTabIdx = oldHover;
+            g_animTabPrevHover.snap(g_animHoverTabIdx == oldHover ? g_animTabHover.value : 1.0f);
+            g_animTabPrevHover.start(0.0f, 120, now);
+        }
+        g_animHoverTabIdx = newHover;
+        if (newHover >= 0) {
+            g_animTabHover.snap(0.0f);
+            g_animTabHover.start(1.0f, 90, now);
+        } else {
+            g_animTabHover.snap(0.0f);
+        }
+        ensureUiAnimTimer();
+    }
+    if (newCloseHover != oldCloseHover) {
+        g_animTabCloseHover.start(newCloseHover ? 1.0f : 0.0f, 90, now);
+        ensureUiAnimTimer();
+    }
+}
+
+inline void startActivityHoverAnim(int newHover, int oldHover) {
+    const uint64_t now = GetTickCount64();
+    if (newHover == oldHover) return;
+    if (oldHover >= 0) {
+        g_animPrevHoverActivityIdx = oldHover;
+        g_animActivityPrevHover.snap(
+            g_animHoverActivityIdx == oldHover ? g_animActivityHover.value : 1.0f);
+        g_animActivityPrevHover.start(0.0f, 120, now);
+    }
+    g_animHoverActivityIdx = newHover;
+    if (newHover >= 0) {
+        g_animActivityHover.snap(0.0f);
+        g_animActivityHover.start(1.0f, 90, now);
+    } else {
+        g_animActivityHover.snap(0.0f);
+    }
+    ensureUiAnimTimer();
+}
 uint64_t g_nextTabId = 0;
 HWND g_groupViews[2] = {nullptr, nullptr};
 nc::LanguageId g_groupViewLang[2] = {nc::LanguageId::PlainText, nc::LanguageId::PlainText};
@@ -3747,27 +3847,51 @@ void paintActivityBar(const Layout &l) {
     const int iconCount = static_cast<int>(std::size(kIcons));
     const int iconSize = S(g_theme.activityBarActionSize);
 
+    // Track primary sidebar slot for smooth indicator slide (Group 1).
+    if (g_activityIndex >= 0 && g_activityIndex < 6) {
+        if (g_animLastActivity < 0) {
+            g_animLastActivity = g_activityIndex;
+            g_animActivitySlot.snap(static_cast<float>(g_activityIndex));
+        } else if (g_activityIndex != g_animLastActivity) {
+            g_animLastActivity = g_activityIndex;
+            g_animActivitySlot.start(static_cast<float>(g_activityIndex), 140, GetTickCount64());
+            ensureUiAnimTimer();
+        }
+    }
+
     for (int k = 0; k < iconCount; ++k) {
         RECT box = {l.activityBar.left, l.activityBar.top + k * iconSize, l.activityBar.right,
                     l.activityBar.top + (k + 1) * iconSize};
         const bool active = (k == 6) ? g_chatVisible : (k == g_activityIndex);
-        const bool highlighted = active || k == g_hoverActivity;
-        drawIconTinted(kIcons[k], box,
-                       highlighted ? g_theme.activityBarForeground
-                                   : g_theme.activityBarInactiveForeground,
-                       g_theme.activityBarIconSize);
+        float hoverT = (k == g_hoverActivity) ? 1.0f : 0.0f;
+        if (k == g_animHoverActivityIdx) hoverT = g_animActivityHover.value;
+        else if (k == g_animPrevHoverActivityIdx && g_animActivityPrevHover.active) {
+            hoverT = g_animActivityPrevHover.value;
+        }
+        const nc::Rgba iconTint = active
+                                      ? g_theme.activityBarForeground
+                                      : nc::lerpColor(g_theme.activityBarInactiveForeground,
+                                                      g_theme.activityBarForeground, hoverT);
+        drawIconTinted(kIcons[k], box, iconTint, g_theme.activityBarIconSize);
         // ProgressLocation.Extensions shows a compact progress badge on the
         // activity-bar icon after 300 ms (progressService.ts:468-491,
         // paneCompositePart.css:238-265). The sidebar's 2 px bar is easy to miss,
         // so the badge is the persistent "loading extensions" signal.
         if (k == 4) paintActivityProgressBadge(box);
-        if (active) {
-            // 2 px indicator, inset 10 px from both ends: activitybarpart.css.
+        if (k == 6 && g_chatVisible) {
             RECT indicator = {l.activityBar.left, box.top + S(g_theme.activityBarIndicatorInset),
-                             l.activityBar.left + S(g_theme.activityBarIndicatorWidth),
+                              l.activityBar.left + S(g_theme.activityBarIndicatorWidth),
                               box.bottom - S(g_theme.activityBarIndicatorInset)};
             fillRect(indicator, g_theme.activityBarActiveBorder);
         }
+    }
+    if (g_animLastActivity >= 0 && g_animLastActivity < 6) {
+        const int topPx = l.activityBar.top +
+                          static_cast<int>(std::lround(g_animActivitySlot.value * iconSize));
+        RECT indicator = {l.activityBar.left, topPx + S(g_theme.activityBarIndicatorInset),
+                          l.activityBar.left + S(g_theme.activityBarIndicatorWidth),
+                          topPx + iconSize - S(g_theme.activityBarIndicatorInset)};
+        fillRect(indicator, g_theme.activityBarActiveBorder);
     }
 }
 
@@ -3895,8 +4019,12 @@ void drawNavArrows(const Layout &l) {
         const bool enabled = i == 0 ? canBack : canForward;
         const RECT box = navActionBounds(l, i);
         const bool hovered = enabled && i == g_hoverNavAction;
-        if (hovered) {
-            fillRound(box, blendColor(g_theme.toolbarHoverBackground, g_theme.titleBarBackground),
+        float hoverT = hovered ? 1.0f : 0.0f;
+        if (enabled && i == g_animHoverNavActionIdx) hoverT = g_animNavActionHover.value;
+        if (hoverT > 0.01f) {
+            const nc::Rgba hoverBg =
+                blendColor(g_theme.toolbarHoverBackground, g_theme.titleBarBackground);
+            fillRound(box, nc::lerpColor(g_theme.titleBarBackground, hoverBg, hoverT),
                       static_cast<float>(S(g_theme.actionLabelRadius)));
         }
         const int glyph = S(16);
@@ -3907,7 +4035,7 @@ void drawNavArrows(const Layout &l) {
         // VS Code dims a disabled navigation action to 40 % opacity.
         drawIconTinted(i == 0 ? "arrow-left" : "arrow-right", glyphRect,
                        g_theme.titleBarActiveForeground, 16,
-                       enabled ? (hovered ? 1.0f : 0.8f) : 0.4f);
+                       enabled ? (0.8f + 0.2f * hoverT) : 0.4f);
     }
 }
 
@@ -4039,8 +4167,12 @@ void paintMenuBar(const Layout &l) {
         const RECT box = titleBarActionBounds(l, index);
         const bool hovered = index == g_hoverTitleBarAction;
         const bool active = titleBarActionActive(spec.action);
-        if (hovered) {
-            fillRound(box, blendColor(g_theme.toolbarHoverBackground, g_theme.titleBarBackground),
+        float hoverT = hovered ? 1.0f : 0.0f;
+        if (index == g_animHoverTitleActionIdx) hoverT = g_animTitleActionHover.value;
+        if (hoverT > 0.01f) {
+            const nc::Rgba hoverBg =
+                blendColor(g_theme.toolbarHoverBackground, g_theme.titleBarBackground);
+            fillRound(box, nc::lerpColor(g_theme.titleBarBackground, hoverBg, hoverT),
                       static_cast<float>(S(g_theme.actionLabelRadius)));
         }
         const char *icon = (active || !spec.iconOff) ? spec.iconOn : spec.iconOff;
@@ -8788,9 +8920,15 @@ void paintTabStripGroup(const RECT &strip, int group) {
         const RECT box{x, strip.top, x + width, strip.bottom};
         const bool active = (static_cast<int>(i) == g_activeTab);
         const bool hovered = (static_cast<int>(i) == g_hoverTab);
+        const int idx = static_cast<int>(i);
+        float tabHoverT = hovered ? 1.0f : 0.0f;
+        if (idx == g_animHoverTabIdx) tabHoverT = g_animTabHover.value;
+        else if (idx == g_animPrevHoverTabIdx && g_animTabPrevHover.active) {
+            tabHoverT = g_animTabPrevHover.value;
+        }
         fillRect(box, active ? g_theme.tabActiveBackground
-                             : (hovered ? g_theme.tabHoverBackground
-                                        : g_theme.tabInactiveBackground));
+                             : nc::lerpColor(g_theme.tabInactiveBackground,
+                                             g_theme.tabHoverBackground, tabHoverT));
 
         if (active) {
             // .tab.active.tab-border-top-container (tab.activeBorderTop).
@@ -8852,12 +8990,13 @@ void paintTabStripGroup(const RECT &strip, int group) {
             const float radius = static_cast<float>(S(4));
             g_render.fillEllipse(cxDot, cyDot, radius, radius, dotColor);
         } else if (showActions) {
-            if (hovered && g_hoverTabClose) {
-                fillRound(close,
-                          blendColor(g_theme.toolbarHoverBackground,
-                                     active ? g_theme.tabActiveBackground
-                                            : g_theme.tabHoverBackground),
-                          3.0f);
+            const float closeHoverT =
+                (hovered && g_hoverTabClose) ? g_animTabCloseHover.value : 0.0f;
+            if (closeHoverT > 0.01f) {
+                const nc::Rgba baseBg =
+                    active ? g_theme.tabActiveBackground : g_theme.tabHoverBackground;
+                const nc::Rgba hoverBg = blendColor(g_theme.toolbarHoverBackground, baseBg);
+                fillRound(close, nc::lerpColor(baseBg, hoverBg, closeHoverT), 3.0f);
             }
             drawIconTinted("close", close, foreground, g_theme.tabCloseIconSize);
         }
@@ -9390,6 +9529,7 @@ COLORREF blendOpaqueColorref(nc::Rgba fg, nc::Rgba bg) {
 
 void paintScrollbarGdi(const Layout &l, HDC dc) {
     if (l.scrollbar.right <= l.scrollbar.left || l.scrollbar.bottom <= l.scrollbar.top) return;
+    ensureScrollAnimInit();
     HBRUSH bgBrush = CreateSolidBrush(g_theme.editorBackground.colorref() & 0x00FFFFFF);
     FillRect(dc, &l.scrollbar, bgBrush);
     DeleteObject(bgBrush);
@@ -9398,10 +9538,12 @@ void paintScrollbarGdi(const Layout &l, HDC dc) {
     const int trackPad = S(g_theme.scrollbarTrackPadding);
     RECT thumb{l.scrollbar.left + trackPad, t.thumbStart, l.scrollbar.right - trackPad,
                t.thumbStart + t.thumbLength};
-    const nc::Rgba slider =
+    nc::Rgba slider =
         g_scrollDrag == 1 ? g_theme.scrollbarSliderActive
-                          : (g_hoverScrollbar ? g_theme.scrollbarSliderHover
-                                              : g_theme.scrollbarSlider);
+                          : nc::lerpColor(g_theme.scrollbarSlider, g_theme.scrollbarSliderHover,
+                                          g_animScrollHover.value);
+    const float op = (g_scrollDrag == 1) ? 1.0f : g_animScrollOpacity.value;
+    slider.a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(slider.a * op)), 0, 255));
     const COLORREF thumbCol = blendOpaqueColorref(slider, g_theme.editorBackground);
     HBRUSH thumbBrush = CreateSolidBrush(thumbCol);
     const int radius = S(g_theme.scrollbarSliderRadius);
@@ -9421,6 +9563,7 @@ void paintScrollbarGdi(const Layout &l, HDC dc) {
 
 void paintHorizontalScrollbarGdi(const Layout &l, HDC dc) {
     if (l.hScroll.right <= l.hScroll.left || l.hScroll.bottom <= l.hScroll.top) return;
+    ensureScrollAnimInit();
     HBRUSH bgBrush = CreateSolidBrush(g_theme.editorBackground.colorref() & 0x00FFFFFF);
     FillRect(dc, &l.hScroll, bgBrush);
     DeleteObject(bgBrush);
@@ -9429,10 +9572,12 @@ void paintHorizontalScrollbarGdi(const Layout &l, HDC dc) {
     const int trackPad = S(g_theme.scrollbarTrackPadding);
     RECT thumb{t.thumbStart, l.hScroll.top + trackPad, t.thumbStart + t.thumbLength,
                l.hScroll.bottom - trackPad};
-    const nc::Rgba slider =
+    nc::Rgba slider =
         g_scrollDrag == 2 ? g_theme.scrollbarSliderActive
-                          : (g_hoverScrollbar ? g_theme.scrollbarSliderHover
-                                              : g_theme.scrollbarSlider);
+                          : nc::lerpColor(g_theme.scrollbarSlider, g_theme.scrollbarSliderHover,
+                                          g_animScrollHover.value);
+    const float op = (g_scrollDrag == 2) ? 1.0f : g_animScrollOpacity.value;
+    slider.a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(slider.a * op)), 0, 255));
     const COLORREF thumbCol = blendOpaqueColorref(slider, g_theme.editorBackground);
     HBRUSH thumbBrush = CreateSolidBrush(thumbCol);
     const int radius = S(g_theme.scrollbarSliderRadius);
@@ -18051,6 +18196,44 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     if (msg == WM_KILLFOCUS || msg == WM_LBUTTONDOWN || msg == WM_MOUSEWHEEL) {
         g_ghost.hide();
     }
+    if (msg == WM_LBUTTONDOWN) {
+        g_smoothScroll.reset();
+    }
+    if (msg == WM_KEYDOWN) {
+        switch (wParam) {
+            case VK_UP: case VK_DOWN: case VK_PRIOR: case VK_NEXT:
+            case VK_HOME: case VK_END:
+                g_smoothScroll.reset();
+                break;
+            default:
+                break;
+        }
+    }
+    if (msg == WM_MOUSEWHEEL && nc::animationsEnabled() &&
+        !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_SHIFT) & 0x8000)) {
+        UINT wheelLines = 3;
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &wheelLines, 0);
+        if (wheelLines != WHEEL_PAGESCROLL && wheelLines > 0) {
+            const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            if (delta != 0) {
+                const double deltaLines =
+                    -(static_cast<double>(delta) / static_cast<double>(WHEEL_DELTA)) *
+                    static_cast<double>(wheelLines);
+                const int firstLine = static_cast<int>(SendMessageW(hwnd, SCI_GETFIRSTVISIBLELINE, 0, 0));
+                const int lineCount = static_cast<int>(SendMessageW(hwnd, SCI_GETLINECOUNT, 0, 0));
+                const int linesOnScreen = static_cast<int>(SendMessageW(hwnd, SCI_LINESONSCREEN, 0, 0));
+                const int maxFirst = std::max(0, lineCount - std::max(1, linesOnScreen));
+                if (g_smoothScrollEditor != hwnd) {
+                    g_smoothScroll.reset();
+                    g_smoothScrollEditor = hwnd;
+                }
+                g_smoothScroll.addDelta(deltaLines, firstLine, maxFirst, GetTickCount64());
+                wakeEditorScrollbar(g_hoverScrollbar);
+                ensureUiAnimTimer();
+                return 0;
+            }
+        }
+    }
     if (msg == WM_SETFOCUS) {
         // Clicking into the editor dismisses the command palette, like VS Code.
         if (g_palette.visible()) g_palette.hide();
@@ -21003,6 +21186,73 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     refreshMergeConflictDecorations(g_editor);
                 }
             }
+            if (wParam == kScrollbarFadeDelayTimer) {
+                KillTimer(hwnd, kScrollbarFadeDelayTimer);
+                if (!g_hoverScrollbar && g_scrollDrag == 0) {
+                    ensureScrollAnimInit();
+                    g_animScrollOpacity.start(0.45f, 280, GetTickCount64());
+                    ensureUiAnimTimer();
+                }
+            }
+            if (wParam == kUiAnimTimer) {
+                const uint64_t now = GetTickCount64();
+                const bool actDirty = g_animActivitySlot.step(now) |
+                                      g_animActivityHover.step(now) |
+                                      g_animActivityPrevHover.step(now);
+                const bool tabDirty = g_animTabHover.step(now) |
+                                      g_animTabPrevHover.step(now) |
+                                      g_animTabCloseHover.step(now);
+                const bool menuDirty = g_animTitleActionHover.step(now) |
+                                       g_animNavActionHover.step(now);
+                const bool scrollAnimDirty = g_animScrollOpacity.step(now) |
+                                             g_animScrollHover.step(now);
+                bool scrollPosDirty = false;
+                if (g_smoothScroll.active && g_smoothScrollEditor && IsWindow(g_smoothScrollEditor) &&
+                    g_smoothScrollEditor == g_editor) {
+                    const int firstLine = static_cast<int>(
+                        SendMessageW(g_smoothScrollEditor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+                    const int lineCount = static_cast<int>(
+                        SendMessageW(g_smoothScrollEditor, SCI_GETLINECOUNT, 0, 0));
+                    const int linesOnScreen = static_cast<int>(
+                        SendMessageW(g_smoothScrollEditor, SCI_LINESONSCREEN, 0, 0));
+                    const int maxFirst = std::max(0, lineCount - std::max(1, linesOnScreen));
+                    const int stepLines = g_smoothScroll.step(now, firstLine, maxFirst);
+                    if (stepLines != 0) {
+                        SendMessageW(g_smoothScrollEditor, SCI_LINESCROLL, 0, stepLines);
+                        scrollPosDirty = true;
+                    }
+                } else if (g_smoothScroll.active) {
+                    g_smoothScroll.reset();
+                }
+                if (actDirty || tabDirty || menuDirty || scrollAnimDirty || scrollPosDirty) {
+                    const Layout al = computeLayout(hwnd);
+                    if (actDirty) InvalidateRect(hwnd, &al.activityBar, FALSE);
+                    if (tabDirty) {
+                        InvalidateRect(hwnd, &al.tabStrip, FALSE);
+                        if (g_split) InvalidateRect(hwnd, &al.tabStrip2, FALSE);
+                    }
+                    if (menuDirty) InvalidateRect(hwnd, &al.menuBar, FALSE);
+                    if (scrollAnimDirty || scrollPosDirty) {
+                        InvalidateRect(hwnd, &al.scrollbar, FALSE);
+                        InvalidateRect(hwnd, &al.hScroll, FALSE);
+                        if (scrollPosDirty) {
+                            InvalidateRect(hwnd, &al.minimap, FALSE);
+                            InvalidateRect(hwnd, &al.statusBar, FALSE);
+                        }
+                    }
+                }
+                const bool anyActive =
+                    g_animActivitySlot.active || g_animActivityHover.active ||
+                    g_animActivityPrevHover.active || g_animTabHover.active ||
+                    g_animTabPrevHover.active || g_animTabCloseHover.active ||
+                    g_animTitleActionHover.active || g_animNavActionHover.active ||
+                    g_animScrollOpacity.active || g_animScrollHover.active ||
+                    g_smoothScroll.active;
+                if (!anyActive) {
+                    KillTimer(hwnd, kUiAnimTimer);
+                    g_uiAnimTimerActive = false;
+                }
+            }
             if (wParam == kGraphHoverTimer) {
                 // The history-row hover delay elapsed: show the details only if
                 // the pointer is still on that row (VS Code's hover group does
@@ -22393,6 +22643,26 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const bool chatSashChanged = g_chatSashHover;
             const bool splitSashChanged = g_splitSashHover;
 
+            if (tabChanged) {
+                startTabHoverAnim(-1, false, g_hoverTab, g_hoverTabClose);
+            }
+            if (actChanged) {
+                startActivityHoverAnim(-1, g_hoverActivity);
+            }
+            if (g_hoverTitleBarAction != -1) {
+                g_animHoverTitleActionIdx = g_hoverTitleBarAction;
+                g_animTitleActionHover.start(0.0f, 110, GetTickCount64());
+                ensureUiAnimTimer();
+            }
+            if (g_hoverNavAction != -1) {
+                g_animHoverNavActionIdx = g_hoverNavAction;
+                g_animNavActionHover.start(0.0f, 110, GetTickCount64());
+                ensureUiAnimTimer();
+            }
+            if (edScrollChanged) {
+                wakeEditorScrollbar(false, false);
+            }
+
             g_hoverMenu = -1;
             g_hoverTab = -1;
             g_hoverTabClose = false;
@@ -22606,6 +22876,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
             if (tabHover != g_hoverTab || tabClose != g_hoverTabClose) {
+                startTabHoverAnim(tabHover, tabClose, g_hoverTab, g_hoverTabClose);
                 g_hoverTab = tabHover;
                 g_hoverTabClose = tabClose;
                 InvalidateRect(hwnd, &layout.tabStrip, FALSE);
@@ -22619,6 +22890,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (index >= 0 && index < 6) activityHover = index;
             }
             if (activityHover != g_hoverActivity) {
+                startActivityHoverAnim(activityHover, g_hoverActivity);
                 g_hoverActivity = activityHover;
                 InvalidateRect(hwnd, &layout.activityBar, FALSE);
             }
@@ -22641,6 +22913,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (titleActionHover != g_hoverTitleBarAction) {
                 g_hoverTitleBarAction = titleActionHover;
+                if (titleActionHover >= 0) {
+                    g_animHoverTitleActionIdx = titleActionHover;
+                    g_animTitleActionHover.snap(0.0f);
+                    g_animTitleActionHover.start(1.0f, 90, GetTickCount64());
+                } else {
+                    g_animTitleActionHover.start(0.0f, 110, GetTickCount64());
+                }
+                ensureUiAnimTimer();
                 InvalidateRect(hwnd, &layout.menuBar, FALSE);
             }
 
@@ -22652,6 +22932,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (navHover != g_hoverNavAction) {
                 g_hoverNavAction = navHover;
+                if (navHover >= 0) {
+                    g_animHoverNavActionIdx = navHover;
+                    g_animNavActionHover.snap(0.0f);
+                    g_animNavActionHover.start(1.0f, 90, GetTickCount64());
+                } else {
+                    g_animNavActionHover.start(0.0f, 110, GetTickCount64());
+                }
+                ensureUiAnimTimer();
                 InvalidateRect(hwnd, &layout.menuBar, FALSE);
             }
             // Breadcrumbs editor-type dropdown: same hover treatment as the other
@@ -22670,6 +22958,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const bool sideScrollHover = PtInRect(&layout.sidebarScroll, pt) != 0;
             if (editorScrollHover != g_hoverScrollbar) {
                 g_hoverScrollbar = editorScrollHover;
+                wakeEditorScrollbar(editorScrollHover);
                 InvalidateRect(hwnd, &layout.scrollbar, FALSE);
                 InvalidateRect(hwnd, &layout.hScroll, FALSE);
             }
@@ -23091,6 +23380,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         pt.x >= thumb.thumbStart && pt.x < thumb.thumbStart + thumb.thumbLength;
                     g_scrollDragGrab = onThumb ? pt.x - thumb.thumbStart : thumb.thumbLength / 2;
                     g_scrollDrag = 2;
+                    g_smoothScroll.reset();
+                    wakeEditorScrollbar(true, true);
                     SetCapture(hwnd);
                     scrollToThumbStart(thumb, pt.x - g_scrollDragGrab, true);
                     InvalidateRect(hwnd, &layout.hScroll, FALSE);
@@ -23251,6 +23542,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         pt.y >= thumb.thumbStart && pt.y < thumb.thumbStart + thumb.thumbLength;
                     g_scrollDragGrab = onThumb ? pt.y - thumb.thumbStart : thumb.thumbLength / 2;
                     g_scrollDrag = 1;
+                    g_smoothScroll.reset();
+                    wakeEditorScrollbar(true, true);
                     SetCapture(hwnd);
                     scrollToThumbStart(thumb, pt.y - g_scrollDragGrab, false);
                     InvalidateRect(hwnd, &layout.scrollbar, FALSE);
@@ -23572,6 +23865,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_scrollDrag = 0;
                 g_scrollDragGrab = 0;
                 ReleaseCapture();
+                wakeEditorScrollbar(g_hoverScrollbar, false);
                 const Layout l = computeLayout(hwnd);
                 if (dragged == 1) InvalidateRect(hwnd, &l.scrollbar, FALSE);
                 if (dragged == 2) InvalidateRect(hwnd, &l.hScroll, FALSE);
@@ -24969,6 +25263,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_chordCheck = true;
                 } else if (arg == L"--directwrite") {
                     // Handled before g_render.init().
+                } else if (arg == L"--no-anim") {
+                    nc::setAnimationsEnabled(false);
                 } else if (arg == L"--demo-empty") {
                     g_demoEmpty = true;
                 } else if (arg == L"--demo-dialog") {

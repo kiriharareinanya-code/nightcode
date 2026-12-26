@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <map>
 
+#include "anim.hpp"
 #include "i18n.hpp"
 #include "icons.hpp"
 
@@ -169,7 +170,7 @@ int VcDialog::showModal(HWND owner, const std::wstring &message, const std::wstr
 
     // Measure with the final font before creating the window, so the box has its
     // final size on the first paint (no resize flash).
-    box_ = CreateWindowExW(WS_EX_TOOLWINDOW, kBoxClass, L"", WS_POPUP, 0, 0, 0, 0, owner,
+    box_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, kBoxClass, L"", WS_POPUP, 0, 0, 0, 0, owner,
                            nullptr, GetModuleHandleW(nullptr), this);
     if (!box_) {
         if (scrim_) DestroyWindow(scrim_);
@@ -187,10 +188,14 @@ int VcDialog::showModal(HWND owner, const std::wstring &message, const std::wstr
     SetWindowRgn(box_, region, TRUE);
 
     if (owner_) EnableWindow(owner_, FALSE);
+    if (scrim_) nc::preparePopupFade(scrim_, 1);
+    nc::preparePopupFade(box_, 40);
     if (scrim_) ShowWindow(scrim_, SW_SHOWNOACTIVATE);
     ShowWindow(box_, SW_SHOW);
     SetForegroundWindow(box_);
     SetFocus(box_);
+    if (scrim_) nc::startPopupFade(scrim_, 120, 0, 77);
+    nc::startPopupFade(box_, 120, 0, 255);
     if (autoCloseMs_ > 0) SetTimer(box_, 1, static_cast<UINT>(autoCloseMs_), nullptr);
 
     MSG msg{};

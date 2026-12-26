@@ -4,6 +4,7 @@
 
 #include <algorithm>
 
+#include "anim.hpp"
 #include "i18n.hpp"
 #include "icons.hpp"
 
@@ -66,16 +67,18 @@ void Infobar::show(HWND owner, InfobarSeverity severity, const std::wstring &mes
             RegisterClassExW(&wc);
             registered = true;
         }
-        window_ = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, kClass, L"",
+        window_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, kClass, L"",
                                   WS_POPUP | WS_CLIPSIBLINGS, 0, 0, 0, 0, owner, nullptr,
                                   GetModuleHandleW(nullptr), this);
         if (!window_) return;
     }
     reposition();
+    nc::preparePopupFade(window_, 40);
     ShowWindow(window_, SW_SHOWNOACTIVATE);
     SetWindowPos(window_, HWND_TOP, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     InvalidateRect(window_, nullptr, TRUE);
+    nc::startPopupFade(window_, 130, MulDiv(8, dpi_, 96), 255);
     KillTimer(window_, kDismissTimer);
     const int timeout = severity_ == InfobarSeverity::Error
                             ? 15000
@@ -86,6 +89,7 @@ void Infobar::show(HWND owner, InfobarSeverity severity, const std::wstring &mes
 void Infobar::hide() {
     if (!window_) return;
     KillTimer(window_, kDismissTimer);
+    nc::stopPopupFade(window_);
     ShowWindow(window_, SW_HIDE);
 }
 

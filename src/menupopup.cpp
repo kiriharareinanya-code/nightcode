@@ -6,6 +6,7 @@
 #include <cwchar>
 #include <vector>
 
+#include "anim.hpp"
 #include "i18n.hpp"
 
 namespace nc {
@@ -386,7 +387,7 @@ int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
         y = std::max(y, top);
     }
 
-    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"NC_MenuPopup", L"",
+    HWND hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"NC_MenuPopup", L"",
                                 WS_POPUP, x, y, state.width, state.height, owner, nullptr,
                                 GetModuleHandleW(nullptr), nullptr);
     if (!hwnd) {
@@ -401,6 +402,7 @@ int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
     // handle tap-down (highlight) / tap-up (commit) in popupProc.
     RegisterTouchWindow(hwnd, 0);
 
+    nc::preparePopupFade(hwnd, 40);
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
     SetFocus(hwnd);
@@ -409,6 +411,7 @@ int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
     SetCapture(hwnd);
     InvalidateRect(hwnd, nullptr, TRUE);
     UpdateWindow(hwnd);
+    nc::startPopupFade(hwnd, 100, 0, 255);
 
     MSG msg;
     while (state.running && GetMessageW(&msg, nullptr, 0, 0)) {

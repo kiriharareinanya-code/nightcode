@@ -7,6 +7,7 @@
 #include <cstring>
 #include <iterator>
 
+#include "anim.hpp"
 #include "i18n.hpp"
 #include "icons.hpp"
 
@@ -85,7 +86,7 @@ bool CommandPalette::create(HWND owner, const Theme &theme) {
         registered = true;
     }
 
-    window_ = CreateWindowExW(WS_EX_TOOLWINDOW, kClassName, L"", WS_POPUP | WS_CLIPSIBLINGS,
+    window_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, kClassName, L"", WS_POPUP | WS_CLIPSIBLINGS,
                               0, 0, 0, 0, owner, nullptr, GetModuleHandleW(nullptr), this);
     if (!window_) return false;
 
@@ -158,6 +159,7 @@ void CommandPalette::show() {
     relayout();
     SetWindowPos(window_, HWND_TOP, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    nc::preparePopupFade(window_, 40);
     ShowWindow(window_, SW_SHOW);
     SetForegroundWindow(window_);
     if (edit_) {
@@ -169,10 +171,12 @@ void CommandPalette::show() {
     // first paint synchronously or the shell's next frame can leave it blank.
     RedrawWindow(window_, nullptr, nullptr,
                  RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    nc::startPopupFade(window_, 110, 0, 255);
 }
 
 void CommandPalette::hide() {
     if (!window_) return;
+    nc::stopPopupFade(window_);
     ShowWindow(window_, SW_HIDE);
     if (inputHandler_ && edit_) SetWindowTextW(edit_, L"");
     inputHandler_ = {};

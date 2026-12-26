@@ -30,6 +30,7 @@ if (-not $tests) { Write-Host "no tests found"; exit 0 }
 
 $commonFlags = @(
     '-std=c++20', '-O1', '-DNOMINMAX', '-DWIN32_LEAN_AND_MEAN', '-DUNICODE', '-D_UNICODE',
+    '-DNIGHTCODE_TEST_BUILD',
     "-I$root\src", "-I$lexillaInc"
 )
 $linkFlags = @('-static', '-lgdi32', '-luser32', '-lmsimg32', '-lshlwapi', '-lwindowscodecs', '-lole32', '-lwinhttp')
