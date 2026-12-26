@@ -86,7 +86,7 @@ void DiffViewer::createPane(Pane &pane) {
     // Match the main editor's text renderer (DirectWrite by default, GDI opt-in).
     static const bool useGdi = std::getenv("NIGHTCODE_GDI") != nullptr;
     SendMessageW(pane.editor, SCI_SETTECHNOLOGY,
-                 useGdi ? SC_TECHNOLOGY_DEFAULT : SC_TECHNOLOGY_DIRECTWRITE, 0);
+                 useGdi ? SC_TECHNOLOGY_DEFAULT : SC_TECHNOLOGY_DIRECTWRITEDC, 0);
     // Margin 0: real original/modified line numbers (right-aligned text so filler rows stay blank).
     SendMessageW(pane.editor, SCI_SETMARGINTYPEN, 0, SC_MARGIN_RTEXT);
     SendMessageW(pane.editor, SCI_SETMARGINLEFT, 0, 0);

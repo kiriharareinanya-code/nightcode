@@ -1148,8 +1148,26 @@ void loadMultiDiffFileAsync(int fileIndex) {
 // Rebuilds the diff viewer from the active diff tab. Cached tabs restore in
 // 0 ms; uncached interactive loads run off the UI thread, and multi-file
 // commits lazily load only the first file until the user picks another one.
+bool closeTab(int index, bool remember = true);
+
+bool ensureDiffViewer() {
+    if (g_diffViewer.hwnd()) return true;
+    if (!g_main) return false;
+    if (!g_diffViewer.create(g_main, g_assetDir)) return false;
+    g_diffViewer.setTheme(g_theme);
+    g_diffViewer.setDpi(g_dpi);
+    g_diffViewer.setCloseHandler([] {
+        if (g_activeTab >= 0 &&
+            g_tabs[static_cast<size_t>(g_activeTab)].mode == EditorDiff) {
+            closeTab(g_activeTab);
+        }
+    });
+    g_diffViewer.setFileSelectHandler([](int index) { loadMultiDiffFileAsync(index); });
+    return true;
+}
+
 void showDiffForTab(Tab &tab) {
-    if (!g_diffViewer.hwnd()) return;
+    if (!ensureDiffViewer()) return;
     if (tab.diffLoaded) {
         if (tab.diffMulti) {
             if (tab.diffCachedFiles.empty()) {
@@ -2804,10 +2822,7 @@ void discardPaintBackbuffer() {
 
 bool ensurePaintBackbuffer(HDC refDC, int width, int height) {
     if (width <= 0 || height <= 0) return false;
-    const bool tooSmall = !g_paintMemDC || !g_paintMemBmp || g_paintMemW < width || g_paintMemH < height;
-    const bool tooLarge = g_paintMemDC && g_paintMemBmp &&
-                          (g_paintMemW > width * 2 + 256 || g_paintMemH > height * 2 + 256);
-    if (!tooSmall && !tooLarge) return true;
+    if (g_paintMemDC && g_paintMemBmp && g_paintMemW >= width && g_paintMemH >= height) return true;
     discardPaintBackbuffer();
     g_paintMemDC = CreateCompatibleDC(refDC);
     if (!g_paintMemDC) return false;
@@ -3281,7 +3296,7 @@ void configureEditor() {
     // GDI matches Notepad4's footprint. NIGHTCODE_GDI=1 selects the cheap path.
     const bool useGdi = std::getenv("NIGHTCODE_GDI") != nullptr;
     SendMessageW(g_editor, SCI_SETTECHNOLOGY,
-                 useGdi ? SC_TECHNOLOGY_DEFAULT : SC_TECHNOLOGY_DIRECTWRITE, 0);
+                 useGdi ? SC_TECHNOLOGY_DEFAULT : SC_TECHNOLOGY_DIRECTWRITEDC, 0);
 
     SendMessageW(g_editor, SCI_SETCODEPAGE, SC_CP_UTF8, 0);
     // Indentation comes from settings (editor.tabSize / insertSpaces) and is
@@ -3298,11 +3313,13 @@ void configureEditor() {
     // The shell paints a VS Code style scrollbar, so Scintilla's own is hidden.
     SendMessageW(g_editor, SCI_SETVSCROLLBAR, 0, 0);
     SendMessageW(g_editor, SCI_SETHSCROLLBAR, 0, 0);
-    // Keep a page-sized layout cache and finish styling off the visible range
-    // during idle ticks so rapid wheel scrolling and large files stay fluid.
+    // Keep a page-sized layout cache and style only up to the visible range
+    // during idle ticks so large files don't eagerly allocate full-document styling.
+    // DirectWrite already double-buffers its swap chain, so only enable Scintilla's
+    // buffered GDI bitmap in GDI mode.
     SendMessageW(g_editor, SCI_SETLAYOUTCACHE, SC_CACHE_PAGE, 0);
-    SendMessageW(g_editor, SCI_SETIDLESTYLING, SC_IDLESTYLING_AFTERVISIBLE, 0);
-    SendMessageW(g_editor, SCI_SETBUFFEREDDRAW, 1, 0);
+    SendMessageW(g_editor, SCI_SETIDLESTYLING, SC_IDLESTYLING_TOVISIBLE, 0);
+    SendMessageW(g_editor, SCI_SETBUFFEREDDRAW, useGdi ? 1 : 0, 0);
 
     SendMessageW(g_editor, SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
     SendMessageW(g_editor, SCI_SETMARGINWIDTHN, 0, S(56));
@@ -10625,19 +10642,53 @@ void paint() {
         return;
     }
 
-    if (!ensurePaintBackbuffer(dc, dirtyW, dirtyH)) {
-        EndPaint(g_main, &ps);
-        return;
+    // Cache only small partial-repaint buffers (<= 1 MB for hover/scroll strips).
+    // Rare full-window repaints use a temporary bitmap freed immediately after BitBlt.
+    const bool useCachedBackbuffer = (static_cast<long long>(dirtyW) * dirtyH) <= (512LL * 512LL);
+    HDC paintDC = nullptr;
+    HDC tempDC = nullptr;
+    HBITMAP tempBmp = nullptr;
+    HGDIOBJ tempOld = nullptr;
+    if (useCachedBackbuffer) {
+        if (!ensurePaintBackbuffer(dc, dirtyW, dirtyH)) {
+            EndPaint(g_main, &ps);
+            return;
+        }
+        paintDC = g_paintMemDC;
+    } else {
+        tempDC = CreateCompatibleDC(dc);
+        if (tempDC) tempBmp = CreateCompatibleBitmap(dc, dirtyW, dirtyH);
+        if (!tempDC || !tempBmp) {
+            if (tempBmp) DeleteObject(tempBmp);
+            if (tempDC) DeleteDC(tempDC);
+            EndPaint(g_main, &ps);
+            return;
+        }
+        tempOld = SelectObject(tempDC, tempBmp);
+        paintDC = tempDC;
     }
+    auto releaseTempBackbuffer = [&]() {
+        if (tempDC) {
+            if (tempOld) SelectObject(tempDC, tempOld);
+            DeleteDC(tempDC);
+            tempDC = nullptr;
+            tempOld = nullptr;
+        }
+        if (tempBmp) {
+            DeleteObject(tempBmp);
+            tempBmp = nullptr;
+        }
+    };
 
     // Compose D2D + GDI into a single offscreen backbuffer so DWM never observes
     // an intermediate frame (e.g. D2D background before GDI scrollbar/minimap/glyphs).
     RECT memRect{0, 0, dirtyW, dirtyH};
-    SelectClipRgn(g_paintMemDC, nullptr);
-    SetViewportOrgEx(g_paintMemDC, 0, 0, nullptr);
+    SelectClipRgn(paintDC, nullptr);
+    SetViewportOrgEx(paintDC, 0, 0, nullptr);
 
     if (d2dDirty) {
-        if (FAILED(g_renderTarget->BindDC(g_paintMemDC, &memRect))) {
+        if (FAILED(g_renderTarget->BindDC(paintDC, &memRect))) {
+            releaseTempBackbuffer();
             EndPaint(g_main, &ps);
             return;
         }
@@ -10691,20 +10742,20 @@ void paint() {
         if (hr == D2DERR_RECREATE_TARGET) discardRenderTarget();
     } else {
         HBRUSH bgBrush = CreateSolidBrush(g_theme.editorBackground.colorref() & 0x00FFFFFF);
-        FillRect(g_paintMemDC, &memRect, bgBrush);
+        FillRect(paintDC, &memRect, bgBrush);
         DeleteObject(bgBrush);
     }
 
     // The minimap, editor scrollbars and status glyphs are pure GDI and draw into
     // the same offscreen buffer before the single atomic BitBlt to the window DC.
     if (minimapDirty || vScrollDirty || hScrollDirty || statusDirty) {
-        SelectClipRgn(g_paintMemDC, nullptr);
-        SetViewportOrgEx(g_paintMemDC, -dirty.left, -dirty.top, nullptr);
-        if (minimapDirty) paintMinimap(layout, g_paintMemDC);
-        if (vScrollDirty) paintScrollbarGdi(layout, g_paintMemDC);
-        if (hScrollDirty) paintHorizontalScrollbarGdi(layout, g_paintMemDC);
-        if (statusDirty) paintStatusBarGlyphs(layout, g_paintMemDC);
-        SetViewportOrgEx(g_paintMemDC, 0, 0, nullptr);
+        SelectClipRgn(paintDC, nullptr);
+        SetViewportOrgEx(paintDC, -dirty.left, -dirty.top, nullptr);
+        if (minimapDirty) paintMinimap(layout, paintDC);
+        if (vScrollDirty) paintScrollbarGdi(layout, paintDC);
+        if (hScrollDirty) paintHorizontalScrollbarGdi(layout, paintDC);
+        if (statusDirty) paintStatusBarGlyphs(layout, paintDC);
+        SetViewportOrgEx(paintDC, 0, 0, nullptr);
     }
 
     HRGN screenClip = shellClipRegion(g_main, layout, client);
@@ -10716,7 +10767,8 @@ void paint() {
         SelectClipRgn(dc, screenClip);
         DeleteObject(screenClip);
     }
-    BitBlt(dc, dirty.left, dirty.top, dirtyW, dirtyH, g_paintMemDC, 0, 0, SRCCOPY);
+    BitBlt(dc, dirty.left, dirty.top, dirtyW, dirtyH, paintDC, 0, 0, SRCCOPY);
+    releaseTempBackbuffer();
 
     // The D2D DC target resets the GDI clip, so a shell frame can cover the
     // child overlays that sit over the editor (find widget, command palette).
@@ -11794,7 +11846,7 @@ struct ClosedTab {
 };
 std::vector<ClosedTab> g_closedTabs;
 
-bool closeTab(int index, bool remember = true) {
+bool closeTab(int index, bool remember) {
     if (index < 0 || index >= static_cast<int>(g_tabs.size())) return true;
     if (!confirmCloseTab(index)) return false;
 
@@ -25559,20 +25611,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         g_imageViewer.setTheme(g_theme);
         g_imageViewer.setDpi(g_dpi);
     }
-    startupTrace("creating-diffviewer");
-    if (g_diffViewer.create(g_main, g_assetDir)) {
-        g_diffViewer.setTheme(g_theme);
-        g_diffViewer.setDpi(g_dpi);
-        g_diffViewer.setCloseHandler([] {
-            // The close button on the diff header closes its tab, like VS Code's
-            // diff editor tab.
-            if (g_activeTab >= 0 &&
-                g_tabs[static_cast<size_t>(g_activeTab)].mode == EditorDiff) {
-                closeTab(g_activeTab);
-            }
-        });
-        g_diffViewer.setFileSelectHandler([](int index) { loadMultiDiffFileAsync(index); });
-    }
+    // DiffViewer is created lazily in ensureDiffViewer() when the first diff tab opens.
     if (g_ghost.create(g_main, g_editor)) g_ghost.setTheme(g_theme);
     if (g_hover.create(g_main)) {
         g_hover.setTheme(g_theme);
