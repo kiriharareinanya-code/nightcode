@@ -83,10 +83,12 @@ void DiffViewer::createPane(Pane &pane) {
     SendMessageW(pane.editor, SCI_SETREADONLY, 1, 0);
     SendMessageW(pane.editor, SCI_SETWRAPMODE, SC_WRAP_NONE, 0);
     SendMessageW(pane.editor, SCI_SETCODEPAGE, SC_CP_UTF8, 0);
-    // Match the main editor's text renderer (DirectWrite by default, GDI opt-in).
-    static const bool useGdi = std::getenv("NIGHTCODE_GDI") != nullptr;
+    // Pure GDI by default; DirectWriteDC is opt-in via --directwrite / NIGHTCODE_DIRECTWRITE=1.
+    const bool useDw = useDirectWrite_ ||
+                       (std::getenv("NIGHTCODE_DIRECTWRITE") != nullptr &&
+                        std::getenv("NIGHTCODE_GDI") == nullptr);
     SendMessageW(pane.editor, SCI_SETTECHNOLOGY,
-                 useGdi ? SC_TECHNOLOGY_DEFAULT : SC_TECHNOLOGY_DIRECTWRITEDC, 0);
+                 useDw ? SC_TECHNOLOGY_DIRECTWRITEDC : SC_TECHNOLOGY_DEFAULT, 0);
     // Margin 0: real original/modified line numbers (right-aligned text so filler rows stay blank).
     SendMessageW(pane.editor, SCI_SETMARGINTYPEN, 0, SC_MARGIN_RTEXT);
     SendMessageW(pane.editor, SCI_SETMARGINLEFT, 0, 0);

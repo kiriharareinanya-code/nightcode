@@ -22,8 +22,6 @@
 #include <commdlg.h>
 #include <shlobj.h>
 #include <shobjidl.h>
-#include <d2d1.h>
-#include <dwrite.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shlwapi.h>
@@ -105,11 +103,11 @@
 #include "workspacewatch.hpp"
 #include "suggestlist.hpp"
 #include "syntax.hpp"
+#include "shellutil.hpp"
+#include "shellrender.hpp"
 #include "theme.hpp"
 #include "touch.hpp"
 
-#pragma comment(lib, "d2d1.lib")
-#pragma comment(lib, "dwrite.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "comctl32.lib")
 
@@ -117,32 +115,52 @@ namespace {
 
 namespace fs = std::filesystem;
 
+// Extracted shell helpers (src/shellutil.{hpp,cpp}).
+using nc::shell::narrow;
+using nc::shell::widen;
+using nc::shell::byteToUtf16;
+using nc::shell::utf16ToByte;
+using nc::shell::eolName;
+using nc::shell::eolScintillaMode;
+using nc::shell::detectEol;
+using nc::shell::lowerExtension;
+using nc::shell::lowerPathKey;
+using nc::shell::isImageViewerPath;
+using nc::shell::isBinaryExtension;
+using nc::shell::looksBinaryBlob;
+using nc::shell::readTextFile;
+using nc::shell::readWholeFile;
+using nc::shell::shortCommitText;
+using nc::shell::shortTimelineRef;
+using nc::shell::blendColor;
+using nc::shell::blendTintOver;
+using nc::shell::loadPrivateFont;
+using nc::shell::loadSetiTheme;
+using nc::shell::setiDefinitionFor;
+
 // ---------------------------------------------------------------- globals
 
 HINSTANCE g_instance = nullptr;
 HWND g_main = nullptr;
 HWND g_editor = nullptr;
 
-ID2D1Factory *g_d2dFactory = nullptr;
-IDWriteFactory *g_dwFactory = nullptr;
-ID2D1DCRenderTarget *g_renderTarget = nullptr;
-ID2D1SolidColorBrush *g_brush = nullptr;
-// Round caps/joins for the commit graph lines, so sampled arcs do not show gaps.
-ID2D1StrokeStyle *g_roundStroke = nullptr;
+// Dual-backend shell renderer: Pure GDI by default (zero D2D/DWrite/D3D11 DLLs);
+// Direct2D/DirectWrite opt-in via --directwrite or NIGHTCODE_DIRECTWRITE=1.
+bool g_useDirectWrite = false;
+nc::ShellRenderer g_render;
 
-IDWriteTextFormat *g_fmtUi = nullptr;
-IDWriteTextFormat *g_fmtUiItalic = nullptr;  // preview tabs (iconLabel.css font-style: italic)
-IDWriteTextFormat *g_fmtUiBold = nullptr;
-IDWriteTextFormat *g_fmtUiSmall = nullptr;        // 12 px: graph badge description, panel tabs
-IDWriteTextFormat *g_fmtUiTiny = nullptr;         // 11 px: part title, h4, count badge
-IDWriteTextFormat *g_fmtUiTinyBold = nullptr;     // 11 px semibold: view pane headers
-IDWriteTextFormat *g_fmtUiDescription = nullptr;  // 0.9em: list label descriptions (author)
-IDWriteTextFormat *g_fmtSection = nullptr;
-IDWriteTextFormat *g_fmtIcons = nullptr;
-IDWriteTextFormat *g_fmtCodicon = nullptr;
-IDWriteTextFormat *g_fmtSeti = nullptr;
+constexpr nc::TextStyle g_fmtUi = nc::TextStyle::Ui;
+constexpr nc::TextStyle g_fmtUiItalic = nc::TextStyle::UiItalic;
+constexpr nc::TextStyle g_fmtUiBold = nc::TextStyle::UiBold;
+constexpr nc::TextStyle g_fmtUiSmall = nc::TextStyle::UiSmall;
+constexpr nc::TextStyle g_fmtUiTiny = nc::TextStyle::UiTiny;
+constexpr nc::TextStyle g_fmtUiTinyBold = nc::TextStyle::UiTinyBold;
+constexpr nc::TextStyle g_fmtUiDescription = nc::TextStyle::UiDescription;
+constexpr nc::TextStyle g_fmtSection = nc::TextStyle::Section;
+constexpr nc::TextStyle g_fmtIcons = nc::TextStyle::Icons;
+constexpr nc::TextStyle g_fmtCodicon = nc::TextStyle::Codicon;
+constexpr nc::TextStyle g_fmtSeti = nc::TextStyle::Seti;
 std::wstring g_assetDir;
-std::map<std::wstring, ID2D1Bitmap *> g_iconCache;
 std::wstring g_uiFontFamily;
 
 nc::Theme g_theme;
@@ -619,14 +637,6 @@ struct CachedFileDiagnostics {
     std::vector<nc::LspDiagnostic> items;
 };
 std::map<std::wstring, CachedFileDiagnostics> g_lspDiagnosticsByFile;
-std::wstring lowerPathKey(const std::wstring &path) {
-    std::wstring key = path;
-    for (wchar_t &c : key) {
-        if (c == L'/') c = L'\\';
-        else c = static_cast<wchar_t>(towlower(c));
-    }
-    return key;
-}
 void renderDiagnosticsForActiveEditor();
 void configureMergeConflictMarkers(HWND editor);
 void refreshMergeConflictDecorations(HWND editor);
@@ -655,7 +665,6 @@ void scmPublish();
 void scmSync();
 void openFile(const std::wstring &path);
 void openFileWithOptions(const std::wstring &path, bool preview, int group, bool focusEditor);
-std::string setiDefinitionFor(const std::wstring &name);
 void openDiffTab(const std::wstring &root, const std::wstring &path, bool staged);
 void openCommitDiffTab(const nc::GitCommit &commit);
 void openCommitFileDiffTab(const std::wstring &repo, const std::wstring &commit,
@@ -909,8 +918,7 @@ enum EditorMode {
     EditorSettings = 6,
 };
 
-std::wstring widen(const std::string &s);
-std::string narrow(const std::wstring &w);
+
 extern std::wstring g_statusMessage;
 extern std::wstring g_filePath;
 
@@ -921,39 +929,6 @@ bool isMarkdownPath(const std::wstring &path) {
     std::transform(extension.begin(), extension.end(), extension.begin(), towlower);
     return extension == L"md" || extension == L"markdown" || extension == L"mdown" ||
            extension == L"mkd" || extension == L"mkdn";
-}
-
-std::wstring lowerExtension(const std::wstring &path) {
-    const size_t dot = path.find_last_of(L'.');
-    if (dot == std::wstring::npos) return L"";
-    std::wstring extension = path.substr(dot + 1);
-    std::transform(extension.begin(), extension.end(), extension.begin(), towlower);
-    return extension;
-}
-
-bool isImageViewerPath(const std::wstring &path) {
-    static const wchar_t *const kExtensions[] = {
-        L"png", L"jpg", L"jpeg", L"jpe", L"gif", L"bmp", L"dib", L"ico", L"tif", L"tiff",
-        L"webp"};
-    const std::wstring extension = lowerExtension(path);
-    for (const wchar_t *candidate : kExtensions) {
-        if (extension == candidate) return true;
-    }
-    return false;
-}
-
-bool isBinaryExtension(const std::wstring &path) {
-    static const wchar_t *const kExtensions[] = {
-        L"exe",  L"dll",  L"lib",  L"obj",  L"o",    L"a",     L"so",   L"class",
-        L"jar",  L"pyc",  L"pdb",  L"zip",  L"7z",   L"rar",   L"gz",   L"tgz",
-        L"bz2",  L"xz",   L"zst",  L"pdf",  L"bin",  L"dat",   L"db",   L"sqlite",
-        L"docx", L"xlsx", L"pptx", L"ttf",  L"otf",  L"woff",  L"woff2", L"mp3",
-        L"mp4",  L"mkv",  L"wav",  L"flac", L"psd",  L"blend", L"dmp",  L"rom"};
-    const std::wstring extension = lowerExtension(path);
-    for (const wchar_t *candidate : kExtensions) {
-        if (extension == candidate) return true;
-    }
-    return false;
 }
 
 int activeEditorMode() {
@@ -1033,7 +1008,6 @@ struct ScopedTabEditor {
 struct NavLocation;
 void recordNavLocation();
 void updateActiveViewers();
-bool readWholeFile(const std::wstring &path, std::vector<char> *out);
 using nc::detectEncoding;
 using nc::decodeToUtf8;
 using nc::encodingName;
@@ -1057,25 +1031,6 @@ std::string readTextFileUtf8(const std::wstring &path) {
         return std::string(bytes.data() + offset, bytes.size() - offset);
     }
     return decodeToUtf8(bytes.data() + offset, bytes.size() - offset, encoding);
-}
-
-std::wstring shortCommitText(const std::wstring &hash) {
-    return hash.size() > 7 ? hash.substr(0, 7) : hash;
-}
-
-// GitTimelineItem.shortenRef(): eight characters and a trailing ^ is kept.
-// The empty tree (a root commit's "previous ref") has this well-known SHA-1.
-std::wstring shortTimelineRef(const std::wstring &ref) {
-    if (ref.size() > 8 && ref.back() == L'^') return ref.substr(0, 8) + L"^";
-    return ref.size() > 8 ? ref.substr(0, 8) : ref;
-}
-
-bool looksBinaryBlob(const std::string &text) {
-    const size_t limit = std::min<size_t>(text.size(), 8192);
-    for (size_t i = 0; i < limit; ++i) {
-        if (text[i] == '\0') return true;
-    }
-    return false;
 }
 
 uint64_t g_diffLoadGen = 0;
@@ -1154,6 +1109,7 @@ bool ensureDiffViewer() {
     if (g_diffViewer.hwnd()) return true;
     if (!g_main) return false;
     if (!g_diffViewer.create(g_main, g_assetDir)) return false;
+    g_diffViewer.setUseDirectWrite(g_useDirectWrite);
     g_diffViewer.setTheme(g_theme);
     g_diffViewer.setDpi(g_dpi);
     g_diffViewer.setCloseHandler([] {
@@ -1766,53 +1722,6 @@ void notify(nc::InfobarSeverity severity, const std::wstring &message) {
     g_infobar.setDpi(g_dpi);
     g_infobar.setAssetDir(g_assetDir);
     g_infobar.show(g_main, severity, message);
-}
-
-D2D1_COLOR_F toD2D(nc::Rgba c) {
-    return D2D1::ColorF(c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f);
-}
-
-std::string narrow(const std::wstring &w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0,
-                                nullptr, nullptr);
-    std::string out(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), n, nullptr,
-                        nullptr);
-    return out;
-}
-
-std::wstring widen(const std::string &s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring out(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n);
-    return out;
-}
-
-const wchar_t *eolName(int eol) {
-    switch (eol) {
-        case 1: return L"CRLF";
-        case 2: return L"CR";
-        default: return L"LF";
-    }
-}
-
-int eolScintillaMode(int eol) {
-    switch (eol) {
-        case 1: return SC_EOL_CRLF;
-        case 2: return SC_EOL_CR;
-        default: return SC_EOL_LF;
-    }
-}
-
-// First line ending in the buffer: CRLF, LF or a lone CR.
-int detectEol(const char *data, size_t length) {
-    for (size_t i = 0; i < length; ++i) {
-        if (data[i] == '\n') return (i > 0 && data[i - 1] == '\r') ? 1 : 0;
-        if (data[i] == '\r') return (i + 1 < length && data[i + 1] == '\n') ? 1 : 2;
-    }
-    return 0;
 }
 
 // ---------------------------------------------------------------- tree model
@@ -2438,367 +2347,39 @@ void focusShellForGraph() {
     if (GetFocus() != g_main) g_keepShellFocus = false;
 }
 
-// ---------------------------------------------------------------- Direct2D
-
-IDWriteTextFormat *makeFormat(const wchar_t *family, float sizeDip, DWRITE_FONT_WEIGHT weight,
-                              DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL) {
-    IDWriteTextFormat *fmt = nullptr;
-    // The shell's D2D render target runs at 96 DPI (1 D2D unit = 1 device pixel)
-    // so Layout/RECT/S()/GDI glyphs/Scintilla share one coordinate space. Scale
-    // logical font sizes to device pixels here.
-    const float sizePx = sizeDip * static_cast<float>(g_dpi) / 96.0f;
-    if (FAILED(g_dwFactory->CreateTextFormat(family, nullptr, weight, style,
-                                             DWRITE_FONT_STRETCH_NORMAL, sizePx, L"zh-CN",
-                                             &fmt))) {
-        return nullptr;
-    }
-    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-    fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    return fmt;
-}
-
-const wchar_t *family() {
-    return g_uiFontFamily.empty() ? L"Segoe UI" : g_uiFontFamily.c_str();
-}
-
-std::map<std::wstring, float> g_textWidthCache;
+// ---------------------------------------------------------------- shell render wrappers
 
 void rebuildTextFormats() {
-    // Resolve the family before creating any format: Chinese UI text must use
-    // Microsoft YaHei UI, otherwise DirectWrite falls back to bitmap SimSun.
-    if (g_uiFontFamily.empty()) {
-        g_uiFontFamily = nc::uiFontFamily();
-    }
-    g_textWidthCache.clear();
-    if (g_fmtUi) g_fmtUi->Release();
-    if (g_fmtUiItalic) g_fmtUiItalic->Release();
-    if (g_fmtUiBold) g_fmtUiBold->Release();
-    if (g_fmtUiSmall) g_fmtUiSmall->Release();
-    if (g_fmtUiTiny) g_fmtUiTiny->Release();
-    if (g_fmtUiTinyBold) g_fmtUiTinyBold->Release();
-    if (g_fmtUiDescription) g_fmtUiDescription->Release();
-    if (g_fmtSection) g_fmtSection->Release();
-    g_fmtUi = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx),
-                         DWRITE_FONT_WEIGHT_NORMAL);
-    g_fmtUiItalic = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx),
-                               DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_ITALIC);
-    g_fmtUiBold = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx),
-                             DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    g_fmtUiSmall = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx - 1),
-                              DWRITE_FONT_WEIGHT_NORMAL);
-    // 11 px surfaces: the sidebar part title (part.css:73, normal weight), the
-    // search "files to include" headings (searchview.css:158) and count badges
-    // (countBadge.css:9).
-    g_fmtUiTiny = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx - 2),
-                             DWRITE_FONT_WEIGHT_NORMAL);
-    // View pane headers are bold in VS Code, except for CJK locales where
-    // paneview.css:96-104 forces normal weight.
-    g_fmtUiTinyBold = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx - 2),
-                                 nc::isCjk() ? DWRITE_FONT_WEIGHT_NORMAL
-                                             : DWRITE_FONT_WEIGHT_BOLD);
-    // List label descriptions are 0.9em of the 13 px workbench font (iconlabel.css:70).
-    g_fmtUiDescription =
-        makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx) * 0.9f,
-                   DWRITE_FONT_WEIGHT_NORMAL);
-    g_fmtSection = makeFormat(family(), static_cast<float>(g_theme.sectionFontSizePx),
-                              DWRITE_FONT_WEIGHT_BOLD);
-    // CJK UI text must not fall back to the bitmap SimSun: YaHei UI has real
-    // outlines and ships with every supported Windows. Latin-only builds keep
-    // Segoe UI, which is the font VS Code uses.
-    g_fmtIcons = makeFormat(family(), 16.0f, DWRITE_FONT_WEIGHT_NORMAL);
-    if (g_fmtIcons) g_fmtIcons->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-
-    // Upstream icon fonts. Sizes follow VS Code: 16 px activity-bar icons and
-    // 16 px file icons, both vertically centred in their row.
-    if (g_fmtCodicon) g_fmtCodicon->Release();
-    if (g_fmtSeti) g_fmtSeti->Release();
-    g_fmtCodicon = makeFormat(L"codicon", 16.0f, DWRITE_FONT_WEIGHT_NORMAL);
-    if (g_fmtCodicon) {
-        g_fmtCodicon->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        g_fmtCodicon->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    }
-    g_fmtSeti = makeFormat(L"seti", 15.0f, DWRITE_FONT_WEIGHT_NORMAL);
-    if (g_fmtSeti) {
-        g_fmtSeti->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        g_fmtSeti->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    }
+    if (g_uiFontFamily.empty()) g_uiFontFamily = nc::uiFontFamily();
+    g_render.setDpi(g_dpi);
+    g_render.setTheme(g_theme);
+    g_render.setAssetDir(g_assetDir);
+    g_render.rebuildFonts(g_uiFontFamily, nc::isCjk());
 }
 
-// ---------------------------------------------------------------- icon fonts
-//
-// VS Code ships two icon fonts: codicon for UI chrome and seti for file types.
-// Both are loaded as process-private fonts, so nothing is installed on the
-// machine and the glyphs are the upstream ones rather than lookalikes.
-
-// The font memory must outlive every use of the font, so the buffers are kept
-// for the process lifetime on purpose.
-std::vector<std::vector<BYTE>> g_fontBuffers;
-
-
-bool loadPrivateFont(const std::wstring &path) {
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-
-    LARGE_INTEGER size{};
-    GetFileSizeEx(file, &size);
-    if (size.QuadPart <= 0) {
-        CloseHandle(file);
-        return false;
-    }
-
-    std::vector<BYTE> data(static_cast<size_t>(size.QuadPart));
-    DWORD read = 0;
-    const BOOL ok = ReadFile(file, data.data(), static_cast<DWORD>(data.size()), &read, nullptr);
-    CloseHandle(file);
-    if (!ok || read != data.size()) return false;
-
-    DWORD installed = 0;
-    if (!AddFontMemResourceEx(data.data(), static_cast<DWORD>(data.size()), nullptr, &installed)) {
-        return false;
-    }
-    g_fontBuffers.push_back(std::move(data));
-    return true;
-}
-
-// DirectWrite does not enumerate fonts added with AddFontMemResourceEx, so the
-// glyphs are rasterised at build time by tools/make-icons.py from the upstream
-// codicon.ttf / seti.ttf. These helpers only blit the results.
-struct IconRef {
-    std::string definition;  // seti definition id, or a codicon name
-};
-
-std::map<std::string, std::string> g_setiByExtension;  // ext -> definition id
-std::map<std::string, std::string> g_setiByFileName;   // exact name -> definition id
-std::map<std::string, std::string> g_setiByLanguage;   // VS Code language id -> definition
-std::string g_setiFileDefinition = "file";
-std::string g_setiFolderDefinition = "folder";
-
-std::string readTextFile(const std::wstring &path) {
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return {};
-    LARGE_INTEGER size{};
-    GetFileSizeEx(file, &size);
-    std::string data(static_cast<size_t>(size.QuadPart), '\0');
-    DWORD read = 0;
-    if (!data.empty()) ReadFile(file, data.data(), static_cast<DWORD>(data.size()), &read, nullptr);
-    CloseHandle(file);
-    data.resize(read);
-    return data;
-}
-
-bool loadSetiTheme(const std::wstring &path) {
-    const std::string text = readTextFile(path);
-    if (text.empty()) return false;
-
-    std::string error;
-    const nc::Json root = nc::Json::parse(text, &error);
-    if (!root.isObject()) return false;
-
-    const nc::Json *extensions = root.find("fileExtensions");
-    if (extensions && extensions->isObject()) {
-        for (const auto &entry : extensions->objectValue) {
-            if (entry.second.isString()) {
-                g_setiByExtension[entry.first] = entry.second.stringValue;
-            }
-        }
-    }
-    const nc::Json *names = root.find("fileNames");
-    if (names && names->isObject()) {
-        for (const auto &entry : names->objectValue) {
-            if (entry.second.isString()) {
-                g_setiByFileName[entry.first] = entry.second.stringValue;
-            }
-        }
-    }
-    // VS Code resolves an extension to a language id and then to the icon, which
-    // is why .cpp is blue: the theme only lists `"cpp"` under languageIds.
-    const nc::Json *languages = root.find("languageIds");
-    if (languages && languages->isObject()) {
-        for (const auto &entry : languages->objectValue) {
-            if (entry.second.isString()) {
-                g_setiByLanguage[entry.first] = entry.second.stringValue;
-            }
-        }
-    }
-    const nc::Json *file = root.find("file");
-    if (file && file->isString()) g_setiFileDefinition = file->stringValue;
-    const nc::Json *folder = root.find("folder");
-    if (folder && folder->isString()) g_setiFolderDefinition = folder->stringValue;
-    // The definitions' glyphs and colours are also read by src/icons.cpp, which
-    // rasterises the vector icons at the requested size.
-    nc::loadSetiGlyphs(path);
-    return true;
-}
-
-// Resolves a file name to the same definition id VS Code uses, so the icon is
-// literally the one the theme file selects.
-std::string setiDefinitionFor(const std::wstring &name) {
-    const std::string utf8 = narrow(name);
-    auto byName = g_setiByFileName.find(utf8);
-    if (byName != g_setiByFileName.end()) return byName->second;
-
-    const size_t dot = utf8.find_last_of('.');
-    if (dot != std::string::npos) {
-        std::string ext = utf8.substr(dot + 1);
-        std::transform(ext.begin(), ext.end(), ext.begin(),
-                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-        auto it = g_setiByExtension.find(ext);
-        if (it != g_setiByExtension.end()) return it->second;
-
-        // Extension -> language id, matching VS Code's built-in associations for
-        // the languages this editor actually highlights.
-        static const std::map<std::string, std::string> kLanguageByExtension = {
-            {"c", "c"},         {"h", "c"},          {"cpp", "cpp"},
-            {"cc", "cpp"},      {"cxx", "cpp"},      {"hpp", "cpp"},
-            {"hh", "cpp"},      {"hxx", "cpp"},      {"js", "javascript"},
-            {"jsx", "javascriptreact"}, {"ts", "typescript"}, {"tsx", "typescriptreact"},
-            {"py", "python"},   {"json", "json"},    {"md", "markdown"},
-            {"html", "html"},   {"css", "css"},      {"xml", "xml"},
-            {"sh", "shellscript"}, {"ps1", "powershell"}, {"yml", "yaml"},
-            {"yaml", "yaml"},   {"rs", "rust"},      {"go", "go"},
-            {"java", "java"},   {"cs", "csharp"},    {"vb", "vb"},
-            {"sql", "sql"},     {"php", "php"},      {"rb", "ruby"},
-            {"lua", "lua"},     {"pl", "perl"},      {"pm", "perl"},
-            {"tex", "latex"},   {"dart", "dart"},    {"toml", "toml"},
-            {"ini", "ini"},     {"cfg", "ini"},      {"diff", "diff"},
-        };
-        auto language = kLanguageByExtension.find(ext);
-        if (language != kLanguageByExtension.end()) {
-            auto icon = g_setiByLanguage.find(language->second);
-            if (icon != g_setiByLanguage.end()) return icon->second;
-        }
-    }
-    return g_setiFileDefinition;
-}
-
-ID2D1Bitmap *loadIconBitmapVariant(const std::string &name, const std::string &variant,
-                                   int sizeDip) {
-    const std::wstring wide = widen(name);
-    const std::wstring variantWide = widen(variant);
-    // Every icon is vector now, so rasterise at the exact device pixel size it
-    // is drawn at (render target runs at 96 DPI = 1:1 device pixels).
-    const int rasterSize = std::max(1, S(sizeDip));
-    const std::wstring key = wide + L"-" + variantWide + L"-" + std::to_wstring(rasterSize);
-    auto it = g_iconCache.find(key);
-    if (it != g_iconCache.end()) return it->second;
-
-    ID2D1Bitmap *bitmap = nullptr;
-    int width = 0;
-    int height = 0;
-    const unsigned char *pixels = nullptr;
-    if (name == "logo") {
-        // The empty-editor graphic is assets/svg/logo.svg, filled with the old
-        // letterpress image's colour (black at 30% opacity).
-        pixels = nc::loadMonochromeSvgPremultiplied(g_assetDir, "\\svg\\logo.svg", rasterSize,
-                                                    nc::Rgba{0, 0, 0, 255}, 0.30f, &width,
-                                                    &height);
-    } else {
-        pixels = nc::loadIconPremultiplied(g_assetDir, name.c_str(), variant.c_str(),
-                                           rasterSize, &width, &height);
-    }
-    if (pixels && width > 0 && height > 0) {
-        const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f,
-            96.0f);
-        g_renderTarget->CreateBitmap(
-            D2D1::SizeU(static_cast<UINT32>(width), static_cast<UINT32>(height)), pixels,
-            static_cast<UINT32>(width) * 4, &props, &bitmap);
-    }
-    g_iconCache[key] = bitmap;
-    return bitmap;
-}
-
-ID2D1Bitmap *loadIconBitmap(const std::string &name, bool active, int sizeDip) {
-    return loadIconBitmapVariant(name, active ? "active" : "normal", sizeDip);
-}
-
-// Draws a monochrome codicon tinted to `tint` via its alpha channel, keeping
-// icons readable in both dark and light themes without altering Seti glyphs.
 void drawIconTinted(const std::string &name, const RECT &box, nc::Rgba tint, int sizeDip = 16,
                     float opacity = 1.0f) {
-    ID2D1Bitmap *bitmap = loadIconBitmapVariant(name, "active", sizeDip);
-    if (!bitmap) return;
-    const float cx = static_cast<float>(box.left + box.right) * 0.5f;
-    const float cy = static_cast<float>(box.top + box.bottom) * 0.5f;
-    const float w = static_cast<float>(S(sizeDip));
-    const float h = static_cast<float>(S(sizeDip));
-    const D2D1_RECT_F dest = D2D1::RectF(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f,
-                                         cy + h * 0.5f);
-    const float alpha = std::clamp(static_cast<float>(tint.a) / 255.0f * opacity, 0.0f, 1.0f);
-    g_brush->SetColor(D2D1::ColorF(tint.r / 255.0f, tint.g / 255.0f, tint.b / 255.0f, alpha));
-    const D2D1_ANTIALIAS_MODE prev = g_renderTarget->GetAntialiasMode();
-    g_renderTarget->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-    g_renderTarget->FillOpacityMask(bitmap, g_brush, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, &dest);
-    g_renderTarget->SetAntialiasMode(prev);
+    g_render.drawIconTinted(name, box, tint, sizeDip, opacity);
 }
 
-// `sizeDip` is the rendered box; VS Code uses 24 px for activity bar actions
-// and 16 px for file icons, both straight from its CSS.
 void drawIconVariant(const std::string &name, const RECT &box, const std::string &variant,
                      int sizeDip = 16, float opacity = 1.0f) {
-    // Recolour neutral monochrome codicons from the active theme so icons stay
-    // legible on Light+ / HC Light surfaces; keep Seti and semantic colour icons
-    // untouched.
-    if (name != "logo" && name.rfind("seti-", 0) != 0) {
-        if (variant == "active") {
-            drawIconTinted(name, box, g_theme.iconForeground, sizeDip, opacity);
-            return;
-        }
-        if (variant == "muted") {
-            drawIconTinted(name, box, g_theme.iconForeground, sizeDip, opacity * 0.8f);
-            return;
-        }
-        if (variant == "normal") {
-            drawIconTinted(name, box, g_theme.descriptionForeground, sizeDip, opacity);
-            return;
-        }
-    }
-    ID2D1Bitmap *bitmap =
-        loadIconBitmapVariant(name, variant, sizeDip);
-    if (!bitmap) return;
-    const float cx = static_cast<float>(box.left + box.right) * 0.5f;
-    const float cy = static_cast<float>(box.top + box.bottom) * 0.5f;
-    const float w = static_cast<float>(S(sizeDip));
-    const float h = static_cast<float>(S(sizeDip));
-    g_renderTarget->DrawBitmap(bitmap, D2D1::RectF(cx - w * 0.5f, cy - h * 0.5f,
-                                                   cx + w * 0.5f, cy + h * 0.5f),
-                               opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    g_render.drawIconVariant(name, box, variant, sizeDip, opacity);
 }
 
 void drawIconBitmap(const std::string &name, const RECT &box, bool active, int sizeDip = 16) {
-    drawIconVariant(name, box, active ? "active" : "normal", sizeDip);
+    g_render.drawIconBitmap(name, box, active, sizeDip);
 }
-// A DC render target, not an HWND one: an HWND target presents a whole swap
-// chain surface, which paints over the Scintilla child window and makes its
-// scrollbar flicker. Drawing through the window DC respects the WS_CLIPCHILDREN
-// region, so the editor area is never touched.
+
+void drawIconBox(const std::string &name, const RECT &dest, bool active, int sizeDip) {
+    g_render.drawIconBox(name, dest, active, sizeDip);
+}
+
 bool ensureRenderTarget(HWND hwnd) {
     (void)hwnd;
-    if (g_renderTarget) return true;
-
-    // 96 DPI makes 1 D2D unit equal 1 device pixel, matching Layout/RECT/S(),
-    // GDI glyphs and Scintilla at every monitor scaling factor.
-    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        96.0f, 96.0f);
-
-    if (FAILED(g_d2dFactory->CreateDCRenderTarget(&props, &g_renderTarget))) return false;
-    if (FAILED(g_renderTarget->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White),
-                                                     &g_brush))) {
-        return false;
-    }
-    if (!g_roundStroke) {
-        const D2D1_STROKE_STYLE_PROPERTIES properties = D2D1::StrokeStyleProperties(
-            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-            D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_SOLID, 0.0f);
-        g_d2dFactory->CreateStrokeStyle(properties, nullptr, 0, &g_roundStroke);
-    }
     return true;
 }
+
 HDC g_paintMemDC = nullptr;
 HBITMAP g_paintMemBmp = nullptr;
 HGDIOBJ g_paintMemOld = nullptr;
@@ -2840,124 +2421,34 @@ bool ensurePaintBackbuffer(HDC refDC, int width, int height) {
 
 void discardRenderTarget() {
     discardPaintBackbuffer();
-    if (g_brush) {
-        g_brush->Release();
-        g_brush = nullptr;
-    }
-    // Bitmaps were created by the render target, so they go with it. Keeping
-    // them would hand the next target bitmaps owned by the discarded one.
-    for (auto &entry : g_iconCache) {
-        if (entry.second) entry.second->Release();
-    }
-    g_iconCache.clear();
-    if (g_renderTarget) {
-        g_renderTarget->Release();
-        g_renderTarget = nullptr;
-    }
+    g_render.discardDeviceResources();
 }
 
-void fillRect(const RECT &r, nc::Rgba color) {
-    g_brush->SetColor(toD2D(color));
-    g_renderTarget->FillRectangle(
-        D2D1::RectF(static_cast<float>(r.left), static_cast<float>(r.top),
-                    static_cast<float>(r.right), static_cast<float>(r.bottom)),
-        g_brush);
+void fillRect(const RECT &r, nc::Rgba color) { g_render.fillRect(r, color); }
+void fillRound(const RECT &r, nc::Rgba color, float radiusPx) {
+    g_render.fillRound(r, color, radiusPx);
 }
-
-void fillRound(const RECT &r, nc::Rgba color, float radiusDip) {
-    g_brush->SetColor(toD2D(color));
-    g_renderTarget->FillRoundedRectangle(
-        D2D1::RoundedRect(
-            D2D1::RectF(static_cast<float>(r.left), static_cast<float>(r.top),
-                        static_cast<float>(r.right), static_cast<float>(r.bottom)),
-            radiusDip, radiusDip),
-        g_brush);
+void drawRoundRect(const RECT &r, nc::Rgba color, float radiusPx, float strokeWidth = 1.0f) {
+    g_render.drawRoundRect(r, color, radiusPx, strokeWidth);
 }
-
-// Commit graph primitives. The graph is drawn into the same Direct2D DC target as
-// the rest of the chrome, so its lines and dots are anti-aliased like VS Code's SVG.
 void drawLine(float x1, float y1, float x2, float y2, nc::Rgba color, float width) {
-    g_brush->SetColor(toD2D(color));
-    g_renderTarget->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), g_brush, width,
-                             g_roundStroke);
+    g_render.drawLine(x1, y1, x2, y2, color, width);
 }
-
-// Samples a quarter/half circle as short segments. The graph's curves are tiny
-// (5-11 px radius), so eight segments are visually identical to an SVG arc.
 void drawArc(float cx, float cy, float radius, float startDegrees, float sweepDegrees,
              nc::Rgba color, float width) {
-    constexpr int kSteps = 8;
-    constexpr float kPi = 3.14159265358979323846f;
-    auto point = [&](float degrees) {
-        const float radians = degrees * kPi / 180.0f;
-        return D2D1_POINT_2F(cx + radius * std::cos(radians),
-                             cy + radius * std::sin(radians));
-    };
-    D2D1_POINT_2F from = point(startDegrees);
-    for (int step = 1; step <= kSteps; ++step) {
-        const D2D1_POINT_2F to =
-            point(startDegrees + sweepDegrees * static_cast<float>(step) / kSteps);
-        drawLine(from.x, from.y, to.x, to.y, color, width);
-        from = to;
-    }
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    g_render.drawArc(cx, cy, radius, startDegrees * kDegToRad, sweepDegrees * kDegToRad, color,
+                     width);
 }
-
-void drawText(const std::wstring &text, IDWriteTextFormat *fmt, nc::Rgba color, float x, float y,
+void drawText(const std::wstring &text, nc::TextStyle fmt, nc::Rgba color, float x, float y,
               float w, float h) {
-    if (!fmt || text.empty()) return;
-    g_brush->SetColor(toD2D(color));
-    g_renderTarget->DrawText(text.c_str(), static_cast<UINT32>(text.size()), fmt,
-                             D2D1::RectF(x, y, x + w, y + h), g_brush,
-                             D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    g_render.drawText(text, fmt, color, x, y, w, h);
 }
-
-// Real text measurement, cached per (format, text). The menu bar and status bar
-// used to guess 7 px per character, which is wrong for every non-ASCII label and
-// for anything not in the default font.
-float measureText(IDWriteTextFormat *fmt, const std::wstring &text) {
-    if (!fmt || text.empty()) return 0.0f;
-    std::wstring key = std::to_wstring(reinterpret_cast<uintptr_t>(fmt));
-    key.push_back(L'\x1f');
-    key += text;
-
-    auto it = g_textWidthCache.find(key);
-    if (it != g_textWidthCache.end()) return it->second;
-
-    float width = 0.0f;
-    IDWriteTextLayout *layout = nullptr;
-    if (SUCCEEDED(g_dwFactory->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), fmt,
-                                                4096.0f, 256.0f, &layout)) &&
-        layout) {
-        DWRITE_TEXT_METRICS metrics{};
-        if (SUCCEEDED(layout->GetMetrics(&metrics))) {
-            width = metrics.widthIncludingTrailingWhitespace;
-        }
-        layout->Release();
-    }
-    g_textWidthCache[key] = width;
-    return width;
+float measureText(nc::TextStyle fmt, const std::wstring &text) {
+    return g_render.measureText(fmt, text);
 }
-
-// Shortens `text` with an ellipsis so it fits `maxWidth`. Scintilla text uses
-// Scintilla's own clipping; the sidebar badges need real trimming because their
-// width is fixed by the badge and the scrollbar.
-std::wstring elideText(const std::wstring &text, IDWriteTextFormat *fmt, float maxWidth) {
-    if (maxWidth <= 0.0f || !fmt) return {};
-    if (measureText(fmt, text) <= maxWidth) return text;
-    const std::wstring ellipsis = L"\u2026";
-    const float ellipsisWidth = measureText(fmt, ellipsis);
-    if (ellipsisWidth > maxWidth) return {};
-    size_t low = 0;
-    size_t high = text.size();
-    while (low < high) {
-        const size_t mid = (low + high + 1) / 2;
-        if (measureText(fmt, text.substr(0, mid)) + ellipsisWidth <= maxWidth) {
-            low = mid;
-        } else {
-            high = mid - 1;
-        }
-    }
-    return text.substr(0, low) + ellipsis;
+std::wstring elideText(const std::wstring &text, nc::TextStyle fmt, float maxWidth) {
+    return g_render.elideText(text, fmt, maxWidth);
 }
 
 // ---------------------------------------------------------------- editor setup
@@ -3080,14 +2571,6 @@ constexpr int kMarkerMergeCurrentContent = 17;
 constexpr int kMarkerMergeIncomingHeader = 18;
 constexpr int kMarkerMergeIncomingContent = 19;
 
-COLORREF blendTintOver(nc::Rgba bg, int r, int g, int b, int alpha) {
-    const int inv = 255 - alpha;
-    const int outR = (r * alpha + bg.r * inv) / 255;
-    const int outG = (g * alpha + bg.g * inv) / 255;
-    const int outB = (b * alpha + bg.b * inv) / 255;
-    return RGB(outR, outG, outB);
-}
-
 void configureMergeConflictMarkers(HWND editor) {
     if (!editor) return;
     const nc::Rgba bg = g_theme.editorBackground;
@@ -3156,7 +2639,6 @@ void applyThemeToEditor() { applyThemeToEditorFor(g_editor, activeLanguage()); }
 void applyEditorOptions(HWND editor, int tabSize, bool insertSpaces);
 void applyFoldingToEditor(HWND editor, nc::LanguageId language);
 void recordDiskState(Tab &tab);
-bool readWholeFile(const std::wstring &path, std::vector<char> *out);
 void replaceTabText(Tab &tab, const std::string &utf8, int eol);
 
 // Attaches a language to one Scintilla control: Lexilla lexer, keyword sets,
@@ -3291,12 +2773,10 @@ void applyEditorOptions(HWND editor, int tabSize, bool insertSpaces) {
 }
 
 void configureEditor() {
-    // Text rendering technology. DirectWrite gives crisper glyphs and proper
-    // ligatures but costs ~21 MB of baseline working set (measured on Win10 x64);
-    // GDI matches Notepad4's footprint. NIGHTCODE_GDI=1 selects the cheap path.
-    const bool useGdi = std::getenv("NIGHTCODE_GDI") != nullptr;
+    // Pure GDI by default (zero D2D/DWrite/D3D11 DLLs loaded). Opt in to
+    // DirectWriteDC with --directwrite or NIGHTCODE_DIRECTWRITE=1.
     SendMessageW(g_editor, SCI_SETTECHNOLOGY,
-                 useGdi ? SC_TECHNOLOGY_DEFAULT : SC_TECHNOLOGY_DIRECTWRITEDC, 0);
+                 g_useDirectWrite ? SC_TECHNOLOGY_DIRECTWRITEDC : SC_TECHNOLOGY_DEFAULT, 0);
 
     SendMessageW(g_editor, SCI_SETCODEPAGE, SC_CP_UTF8, 0);
     // Indentation comes from settings (editor.tabSize / insertSpaces) and is
@@ -3319,7 +2799,7 @@ void configureEditor() {
     // buffered GDI bitmap in GDI mode.
     SendMessageW(g_editor, SCI_SETLAYOUTCACHE, SC_CACHE_PAGE, 0);
     SendMessageW(g_editor, SCI_SETIDLESTYLING, SC_IDLESTYLING_TOVISIBLE, 0);
-    SendMessageW(g_editor, SCI_SETBUFFEREDDRAW, useGdi ? 1 : 0, 0);
+    SendMessageW(g_editor, SCI_SETBUFFEREDDRAW, g_useDirectWrite ? 0 : 1, 0);
 
     SendMessageW(g_editor, SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
     SendMessageW(g_editor, SCI_SETMARGINWIDTHN, 0, S(56));
@@ -4309,7 +3789,7 @@ std::wstring menuDisplayLabel(int index) {    std::wstring label = nc::T(kMenus[
 int menuLabelWidth(int index);
 RECT windowControlBounds(const Layout &l, int index);
 RECT commandCenterBounds(const Layout &l);
-nc::Rgba blendColor(nc::Rgba foreground, nc::Rgba background);
+
 // Title bar hover state (defined just below the menu label metrics).
 extern int g_hoverTitleBarAction;
 extern int g_hoverNavAction;
@@ -4471,15 +3951,6 @@ bool g_hoverSidebarScroll = false;
 int g_hoverTitleBarAction = -1;
 // Navigation arrows: -1 = none, 0 = back, 1 = forward.
 int g_hoverNavAction = -1;
-nc::Rgba blendColor(nc::Rgba foreground, nc::Rgba background) {
-    const int alpha = foreground.a;
-    if (alpha >= 255) return foreground;
-    auto mix = [alpha](uint8_t f, uint8_t b) {
-        return static_cast<uint8_t>((f * alpha + b * (255 - alpha) + 127) / 255);
-    };
-    return nc::Rgba{mix(foreground.r, background.r), mix(foreground.g, background.g),
-                    mix(foreground.b, background.b), 255};
-}
 
 // Measured label width including the item padding. Shared by the painter and the
 // hit test so the two can never disagree.
@@ -4691,38 +4162,25 @@ void paintWelcome(const Layout &l) {
     const int headerBottom = geometry.header.bottom;
     const int headerTop = std::max<int>(geometry.header.top, headerBottom - blockHeight);
 
-    IDWriteTextFormat *h1Format = makeFormat(family(), h1Dip,
-                                             DWRITE_FONT_WEIGHT_NORMAL);
-    if (h1Format) {
-        drawText(nc::T(nc::Str::AppName), h1Format, (g_theme.foreground),
-                 static_cast<float>(geometry.header.left), static_cast<float>(headerTop),
-                 static_cast<float>(geometry.header.right - geometry.header.left),
-                 static_cast<float>(h1Line));
-        h1Format->Release();
-    }
-    IDWriteTextFormat *subtitleFormat = makeFormat(family(), subtitleDip,
-                                                   DWRITE_FONT_WEIGHT_NORMAL);
-    if (subtitleFormat) {
-        drawText(nc::T(nc::Str::EditingEvolved), subtitleFormat, (g_theme.descriptionForeground),
-                 static_cast<float>(geometry.header.left), static_cast<float>(headerTop + h1Line),
-                 static_cast<float>(geometry.header.right - geometry.header.left),
-                 static_cast<float>(subtitleLine));
-        subtitleFormat->Release();
-    }
+    g_render.drawTextSized(nc::T(nc::Str::AppName), h1Dip, g_theme.foreground,
+                           static_cast<float>(geometry.header.left), static_cast<float>(headerTop),
+                           static_cast<float>(geometry.header.right - geometry.header.left),
+                           static_cast<float>(h1Line));
+    g_render.drawTextSized(nc::T(nc::Str::EditingEvolved), subtitleDip,
+                           g_theme.descriptionForeground,
+                           static_cast<float>(geometry.header.left),
+                           static_cast<float>(headerTop + h1Line),
+                           static_cast<float>(geometry.header.right - geometry.header.left),
+                           static_cast<float>(subtitleLine));
 
     // Section heading: h2 at 1.5em/19.5 px, weight 400, margin-bottom 5 px.
     const float h2Dip = kWelcomeRootFontSize * 1.5f;
-    IDWriteTextFormat *h2Format = makeFormat(family(), h2Dip,
-                                             DWRITE_FONT_WEIGHT_NORMAL);
     const int h2Line = static_cast<int>(std::lround(h2Dip * 1.35f * g_dpi / 96.0f));
     int leftY = geometry.rowTop;
-    if (h2Format) {
-        drawText(nc::T(nc::Str::WelcomeStart), h2Format, (g_theme.foreground),
-                 static_cast<float>(geometry.leftColumn.left), static_cast<float>(leftY),
-                 static_cast<float>(geometry.leftColumn.right - geometry.leftColumn.left),
-                 static_cast<float>(h2Line));
-        h2Format->Release();
-    }
+    g_render.drawTextSized(nc::T(nc::Str::WelcomeStart), h2Dip, g_theme.foreground,
+                           static_cast<float>(geometry.leftColumn.left), static_cast<float>(leftY),
+                           static_cast<float>(geometry.leftColumn.right - geometry.leftColumn.left),
+                           static_cast<float>(h2Line));
     leftY += h2Line + S(5);
 
     // Start rows: 24 px line height, 20 px codicon at textLink.foreground, label at
@@ -4754,15 +4212,10 @@ void paintWelcome(const Layout &l) {
     // ("You have no recent folders," + link + "to start."); the link is painted in
     // textLink.foreground like every other anchor on the page.
     leftY += S(kWelcomeSectionGap);
-    IDWriteTextFormat *recentFormat = makeFormat(family(), h2Dip,
-                                                 DWRITE_FONT_WEIGHT_NORMAL);
-    if (recentFormat) {
-        drawText(nc::T(nc::Str::WelcomeRecent), recentFormat, (g_theme.foreground),
-                 static_cast<float>(geometry.leftColumn.left), static_cast<float>(leftY),
-                 static_cast<float>(geometry.leftColumn.right - geometry.leftColumn.left),
-                 static_cast<float>(h2Line));
-        recentFormat->Release();
-    }
+    g_render.drawTextSized(nc::T(nc::Str::WelcomeRecent), h2Dip, g_theme.foreground,
+                           static_cast<float>(geometry.leftColumn.left), static_cast<float>(leftY),
+                           static_cast<float>(geometry.leftColumn.right - geometry.leftColumn.left),
+                           static_cast<float>(h2Line));
     leftY += h2Line + S(5);
     const nc::WelcomeRecentEmpty recent = nc::welcomeRecentEmptyText();
     float cursorX = static_cast<float>(geometry.leftColumn.left);
@@ -4789,14 +4242,7 @@ void paintWelcome(const Layout &l) {
              footerY + (S(24) - checkbox) / 2 + checkbox};
     fillRound(box, g_theme.inputBackground, static_cast<float>(S(3)));
     if (g_theme.inputBorder.a > 0) {
-        g_brush->SetColor(toD2D(g_theme.inputBorder));
-        g_renderTarget->DrawRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(static_cast<float>(box.left) + 0.5f,
-                                          static_cast<float>(box.top) + 0.5f,
-                                          static_cast<float>(box.right) - 0.5f,
-                                          static_cast<float>(box.bottom) - 0.5f),
-                              static_cast<float>(S(3)), static_cast<float>(S(3))),
-            g_brush, 1.0f);
+        drawRoundRect(box, g_theme.inputBorder, static_cast<float>(S(3)), 1.0f);
     }
     // A tick: VS Code uses the `check` codicon inside the box when checked.
     if (g_welcomeOnStartup) {
@@ -4836,14 +4282,7 @@ void paintEmptyEditorGroup(const Layout &l) {
     // The logo keeps the old letterpress watermark's colour: black at 30%
     // opacity (logo.svg's own #884499 is recoloured by the rasteriser).
     const int artLeft = centerX - artSize / 2;
-    ID2D1Bitmap *bitmap = loadIconBitmap("logo", false, 260);
-    if (bitmap) {
-        g_renderTarget->DrawBitmap(bitmap, D2D1::RectF(static_cast<float>(artLeft),
-                                                       static_cast<float>(y),
-                                                       static_cast<float>(artLeft + artSize),
-                                                       static_cast<float>(y + artSize)),
-                                   1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-    }
+    drawIconBox("logo", RECT{artLeft, y, artLeft + artSize, y + artSize}, false, 260);
     y += artSize;
 
     // Two right-aligned label cells and two left-aligned keybinding cells, with
@@ -5425,17 +4864,10 @@ int searchRowLeft(const Layout &l) { return l.sidebar.left; }
 void paintInputBox(const RECT &box, bool focused) {
     fillRound(box, g_theme.inputBackground, static_cast<float>(S(g_theme.inputRadius)));
     const float radius = static_cast<float>(S(g_theme.inputRadius));
-    const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(
-        D2D1::RectF(static_cast<float>(box.left) + 0.5f, static_cast<float>(box.top) + 0.5f,
-                    static_cast<float>(box.right) - 0.5f,
-                    static_cast<float>(box.bottom) - 0.5f),
-        radius, radius);
     if (focused) {
-        g_brush->SetColor(toD2D(g_theme.focusBorder));
-        g_renderTarget->DrawRoundedRectangle(rounded, g_brush, 1.0f);
+        drawRoundRect(box, g_theme.focusBorder, radius, 1.0f);
     } else if (g_theme.inputBorder.a > 0) {
-        g_brush->SetColor(toD2D(g_theme.inputBorder));
-        g_renderTarget->DrawRoundedRectangle(rounded, g_brush, 1.0f);
+        drawRoundRect(box, g_theme.inputBorder, radius, 1.0f);
     }
 }
 
@@ -5446,15 +4878,7 @@ void paintInputOption(const RECT &box, const char *icon, bool on, bool hovered) 
     const float radius = static_cast<float>(S(g_theme.inputOptionRadius));
     if (on) {
         fillRound(box, g_theme.inputOptionActiveBackground, radius);
-        g_brush->SetColor(toD2D(g_theme.inputOptionActiveBorder));
-        g_renderTarget->DrawRoundedRectangle(
-            D2D1::RoundedRect(
-                D2D1::RectF(static_cast<float>(box.left) + 0.5f,
-                            static_cast<float>(box.top) + 0.5f,
-                            static_cast<float>(box.right) - 0.5f,
-                            static_cast<float>(box.bottom) - 0.5f),
-                radius, radius),
-            g_brush, 1.0f);
+        drawRoundRect(box, g_theme.inputOptionActiveBorder, radius, 1.0f);
     } else if (hovered) {
         fillRound(box, g_theme.toolbarHoverBackground, radius);
     }
@@ -5962,8 +5386,7 @@ void paintSearchRows(const Layout &l) {
                 const std::wstring preview = widen(match.preview);
                 const int previewRight = rowRight - S(g_theme.searchBadgeMarginRight) -
                     (hovered || selected ? (g_searchReplaceVisible ? 2 : 1) * (S(g_theme.partTitleActionSize) + S(3)) : 0);
-                g_renderTarget->PushAxisAlignedClip(D2D1::RectF(contents, y, std::max(contents, previewRight), y + row),
-                                                    D2D1_ANTIALIAS_MODE_ALIASED);
+                g_render.pushClip(RECT{contents, y, std::max(contents, previewRight), y + row});
                 // searchResultsView.ts:456-463. Never re-find the first occurrence on a shared line.
                 const nc::PreviewSpan span{static_cast<int>(match.previewStart),
                     static_cast<int>(std::min(match.length, match.preview.size() - match.previewStart)), true};
@@ -6001,7 +5424,7 @@ void paintSearchRows(const Layout &l) {
                              static_cast<float>(y),
                              std::max(0, previewRight - contents), static_cast<float>(row));
                 }
-                g_renderTarget->PopAxisAlignedClip();
+                g_render.popClip();
             }
             if ((hovered || selected) && entry.kind != SearchRow::Kind::Folder) {
                 const int actionSize = S(g_theme.partTitleActionSize);
@@ -6557,14 +5980,8 @@ void paintGraphLanes(const nc::GitGraphRow &row, const nc::GitCommit &commit, in
     const float nodeRadius = static_cast<float>(S(g_theme.graphNodeRadius));
     const nc::Rgba laneColor = graphLaneColor(row.color);
     auto circle = [&](float radius, float strokeWidth, nc::Rgba fill, bool filled) {
-        const D2D1_ELLIPSE ellipse =
-            D2D1::Ellipse(D2D1::Point2F(centreX, centreY), radius, radius);
-        if (filled) {
-            g_brush->SetColor(toD2D(fill));
-            g_renderTarget->FillEllipse(ellipse, g_brush);
-        }
-        g_brush->SetColor(toD2D(rowBackground));
-        g_renderTarget->DrawEllipse(ellipse, g_brush, strokeWidth, g_roundStroke);
+        if (filled) g_render.fillEllipse(centreX, centreY, radius, radius, fill);
+        g_render.drawEllipse(centreX, centreY, radius, radius, rowBackground, strokeWidth);
     };
     if (row.current) {
         circle(nodeRadius + 3.0f, nodeStroke, laneColor, true);
@@ -7811,23 +7228,9 @@ int paintScmBody(const Layout &l) {
     const nc::Rgba buttonBackground =
         enabled ? g_theme.buttonBackground : blendColor(g_theme.buttonBackground,
                                                         g_theme.sideBarBackground);
-    g_brush->SetColor(toD2D(buttonBackground));
-    g_renderTarget->FillRoundedRectangle(
-        D2D1::RoundedRect(
-            D2D1::RectF(static_cast<float>(g_scmCommitButtonRect.left),
-                        static_cast<float>(g_scmCommitButtonRect.top),
-                        static_cast<float>(g_scmCommitButtonRect.right),
-                        static_cast<float>(g_scmCommitButtonRect.bottom)),
-            static_cast<float>(S(g_theme.scmButtonRadius)),
-            static_cast<float>(S(g_theme.scmButtonRadius))),
-        g_brush);
-    g_brush->SetColor(toD2D(buttonBackground));
-    g_renderTarget->FillRectangle(
-        D2D1::RectF(static_cast<float>(g_scmCommitDropdownRect.left),
-                    static_cast<float>(g_scmCommitDropdownRect.top),
-                    static_cast<float>(g_scmCommitDropdownRect.right),
-                    static_cast<float>(g_scmCommitDropdownRect.bottom)),
-        g_brush);
+    fillRound(g_scmCommitButtonRect, buttonBackground,
+              static_cast<float>(S(g_theme.scmButtonRadius)));
+    fillRect(g_scmCommitDropdownRect, buttonBackground);
     // The two halves are joined by a 1 px buttonBackground separator.
     RECT separator{g_scmCommitDropdownRect.left, g_scmCommitDropdownRect.top + S(4),
                    g_scmCommitDropdownRect.left + 1, g_scmCommitDropdownRect.bottom - S(4)};
@@ -7866,10 +7269,7 @@ int paintScmBody(const Layout &l) {
     const int rowHeight = scmRowHeight();
     const int listTop = y;
     const int listBottom = scmSectionEnd(l) - S(g_theme.spacingUnit);
-    g_renderTarget->PushAxisAlignedClip(
-        D2D1::RectF(static_cast<float>(l.sidebar.left), static_cast<float>(listTop),
-                    static_cast<float>(l.sidebar.right), static_cast<float>(listBottom)),
-        D2D1_ANTIALIAS_MODE_ALIASED);
+    g_render.pushClip(RECT{l.sidebar.left, listTop, l.sidebar.right, listBottom});
     const int rowOffset = rowHeight > 0 ? g_scmScroll % rowHeight : 0;
     const size_t firstRow = rowHeight > 0 ? static_cast<size_t>(g_scmScroll / rowHeight) : 0;
     y -= rowOffset;
@@ -8001,7 +7401,7 @@ int paintScmBody(const Layout &l) {
         g_scmRowBoxes.push_back(box);
         y += rowHeight;
     }
-    g_renderTarget->PopAxisAlignedClip();
+    g_render.popClip();
     g_scmListRect = RECT{l.sidebar.left, listTop, l.sidebar.right - S(1), listBottom};
     return scmSectionEnd(l);
 }
@@ -8036,10 +7436,7 @@ void paintGraphPane(const Layout &l, int headerTop, std::vector<TitleAction> *gr
         return;
     }
 
-    g_renderTarget->PushAxisAlignedClip(
-        D2D1::RectF(static_cast<float>(body.left), static_cast<float>(body.top),
-                    static_cast<float>(body.right), static_cast<float>(body.bottom)),
-        D2D1_ANTIALIAS_MODE_ALIASED);
+    g_render.pushClip(body);
     const bool scrollbar = graphScrollbarVisible(l);
     const int rowRight = body.right - (scrollbar ? S(g_theme.listScrollbarWidth) : 0);
     const int contentRight = rowRight - S(g_theme.graphContentPaddingRight);
@@ -8051,7 +7448,7 @@ void paintGraphPane(const Layout &l, int headerTop, std::vector<TitleAction> *gr
         if (y >= body.bottom) break;
         paintGraphRow(l, index, y, rowHeight, rowRight, contentRight, focused);
     }
-    g_renderTarget->PopAxisAlignedClip();
+    g_render.popClip();
 }
 
 void paintSourceControlSidebar(const Layout &l) {
@@ -9094,10 +8491,7 @@ void paintExtensionsSidebar(const Layout &l) {
     // The EDIT itself is positioned by layoutChildren(), not here.
     extensionEnsureSearchEdit();
 
-    g_renderTarget->PushAxisAlignedClip(
-        D2D1::RectF(static_cast<float>(view.list.left), static_cast<float>(view.list.top),
-                    static_cast<float>(view.list.right), static_cast<float>(view.list.bottom)),
-        D2D1_ANTIALIAS_MODE_ALIASED);
+    g_render.pushClip(view.list);
     const int sidebarWidth = l.sidebar.right - l.sidebar.left;
     const bool narrow = sidebarWidth <= S(g_theme.extensionsNarrowWidth);
     const bool mini = sidebarWidth <= S(g_theme.extensionsMiniWidth);
@@ -9150,7 +8544,7 @@ void paintExtensionsSidebar(const Layout &l) {
                               view.actionBoxes[i], view.actionKinds[i], narrow, mini);
         }
     }
-    g_renderTarget->PopAxisAlignedClip();
+    g_render.popClip();
 
     RECT sep{l.sidebar.right - 1, l.sidebar.top, l.sidebar.right, l.sidebar.bottom};
     fillRect(sep, g_theme.border);
@@ -9381,7 +8775,7 @@ void paintTabStripGroup(const RECT &strip, int group) {
         // never narrower than its label plus its icon and action strip. The sum
         // mirrors exactly what the paint path spends: paddingLeft, icon, gap,
         // label and the reserved action strip. Pinned tabs are icon-only.
-        IDWriteTextFormat *tabFormat = tab.preview ? g_fmtUiItalic : g_fmtUi;
+        const nc::TextStyle tabFormat = tab.preview ? g_fmtUiItalic : g_fmtUi;
         const float titleWidth = measureText(tabFormat, tab.title);
         const int fitContent = paddingLeft + iconSize + iconGap +
                                static_cast<int>(titleWidth) + actionsWidth;
@@ -9451,13 +8845,12 @@ void paintTabStripGroup(const RECT &strip, int group) {
             // close affordance.
             RECT dot{close.left + S(4), close.top + S(4), close.right - S(4),
                      close.bottom - S(4)};
-            g_brush->SetColor(toD2D(blendColor(foreground, active ? g_theme.tabActiveBackground
-                                                                  : g_theme.tabHoverBackground)));
+            const nc::Rgba dotColor = blendColor(
+                foreground, active ? g_theme.tabActiveBackground : g_theme.tabHoverBackground);
             const float cxDot = static_cast<float>((dot.left + dot.right) / 2);
             const float cyDot = static_cast<float>((dot.top + dot.bottom) / 2);
             const float radius = static_cast<float>(S(4));
-            g_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cxDot, cyDot), radius, radius),
-                                        g_brush);
+            g_render.fillEllipse(cxDot, cyDot, radius, radius, dotColor);
         } else if (showActions) {
             if (hovered && g_hoverTabClose) {
                 fillRound(close,
@@ -10435,61 +9828,23 @@ void paintStatusBar(const Layout &l) {
 
         // The track ring, then the fill arc from -90 degrees clockwise.
         const float radius = 5.5f * static_cast<float>(g_dpi) / 96.0f;
-        const D2D1_ELLIPSE circle{
-            D2D1_POINT_2F{left + ringSize / 2.0f, centerY}, radius, radius};
+        const float cx = left + ringSize / 2.0f;
+        const float cy = centerY;
         const float strokeWidth = static_cast<float>(S(2));
         const nc::Rgba statusFg = g_theme.statusBarForeground;
         const nc::Rgba track =
             blendColor(nc::Rgba{statusFg.r, statusFg.g, statusFg.b, 77},
                        g_theme.statusBarBackground);
-        g_brush->SetColor(toD2D(track));
-        g_renderTarget->DrawEllipse(circle, g_brush, strokeWidth);
+        g_render.drawEllipse(cx, cy, radius, radius, track, strokeWidth);
 
         const float fraction =
             std::clamp(static_cast<float>(context.percent()) / 100.0f, 0.0f, 1.0f);
         if (fraction > 0.001f) {
-            // The fill is a second colour: drawing it with the track's brush is
-            // what made the gauge read as a plain grey circle with no progress.
-            g_brush->SetColor(toD2D(g_theme.statusBarForeground));
-            // 2 pi r, starting at -90 degrees (12 o'clock), like the SVG's
-            // rotate(-90 7 7) (client.js ContextMeter col 12959).
-            const float startAngle = -1.5707963f;  // -90 degrees
-            const float endAngle = startAngle + 6.2831853f * fraction;
-            const D2D1_POINT_2F center{circle.point.x, circle.point.y};
-            D2D1_POINT_2F start{center.x + radius * std::cos(startAngle),
-                                center.y + radius * std::sin(startAngle)};
-            D2D1_POINT_2F end{center.x + radius * std::cos(endAngle),
-                              center.y + radius * std::sin(endAngle)};
-            // A full circle needs two arcs, not one degenerate sweep.
-            if (fraction >= 0.999f) {
-                g_renderTarget->DrawEllipse(circle, g_brush, strokeWidth, g_roundStroke);
-            } else {
-                D2D1_ARC_SEGMENT arc{end,
-                                     D2D1_SIZE_F{radius, radius},
-                                     0.0f,
-                                     D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                                     fraction > 0.5f ? D2D1_ARC_SIZE_LARGE
-                                                     : D2D1_ARC_SIZE_SMALL};
-                ID2D1Factory *factory = nullptr;
-                g_renderTarget->GetFactory(&factory);
-                if (factory) {
-                    ID2D1PathGeometry *path = nullptr;
-                    if (SUCCEEDED(factory->CreatePathGeometry(&path)) && path) {
-                        ID2D1GeometrySink *sink = nullptr;
-                        if (SUCCEEDED(path->Open(&sink)) && sink) {
-                            sink->BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
-                            sink->AddArc(arc);
-                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
-                            sink->Close();
-                            sink->Release();
-                            g_renderTarget->DrawGeometry(path, g_brush, strokeWidth,
-                                                         g_roundStroke);
-                        }
-                        path->Release();
-                    }
-                    factory->Release();
-                }
-            }
+            // 2 pi r, starting at -90 degrees (12 o'clock).
+            const float startAngle = -1.5707963f;
+            const float sweepAngle = 6.2831853f * fraction;
+            g_render.drawArc(cx, cy, radius, startAngle, sweepAngle, g_theme.statusBarForeground,
+                             strokeWidth);
         }
 
         drawText(label, g_fmtUi, g_theme.statusBarForeground,
@@ -10687,16 +10042,11 @@ void paint() {
     SetViewportOrgEx(paintDC, 0, 0, nullptr);
 
     if (d2dDirty) {
-        if (FAILED(g_renderTarget->BindDC(paintDC, &memRect))) {
+        if (!g_render.beginFrame(paintDC, dirty, g_theme.editorBackground)) {
             releaseTempBackbuffer();
             EndPaint(g_main, &ps);
             return;
         }
-
-        g_renderTarget->BeginDraw();
-        g_renderTarget->SetTransform(D2D1::Matrix3x2F::Translation(
-            -static_cast<float>(dirty.left), -static_cast<float>(dirty.top)));
-        g_renderTarget->Clear(toD2D(g_theme.editorBackground));
 
         if (!editorOnScreen && needsPaint(l.editor)) {
             // No editor window exists yet (welcome page, or a folder open with no
@@ -10738,8 +10088,7 @@ void paint() {
         if (g_split) paintSash(l.splitter, g_splitSashHover || g_sashDrag == 3);
         if (statusDirty) paintStatusBar(l);
 
-        HRESULT hr = g_renderTarget->EndDraw();
-        if (hr == D2DERR_RECREATE_TARGET) discardRenderTarget();
+        g_render.endFrame();
     } else {
         HBRUSH bgBrush = CreateSolidBrush(g_theme.editorBackground.colorref() & 0x00FFFFFF);
         FillRect(paintDC, &memRect, bgBrush);
@@ -11517,11 +10866,9 @@ void writeUiCheck() {
                 RECT target{0, 0, probeWidth, probeHeight};
                 Layout probeLayout{};
                 probeLayout.statusBar = target;
-                if (SUCCEEDED(g_renderTarget->BindDC(mem, &target))) {
-                    g_renderTarget->BeginDraw();
-                    g_renderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+                if (g_render.beginFrame(mem, target, g_theme.statusBarBackground)) {
                     paintStatusBar(probeLayout);
-                    g_renderTarget->EndDraw();
+                    g_render.endFrame();
                     probe.ring = g_statusContextRingRect;
                     probe.pixels.assign(static_cast<uint32_t *>(bits),
                                         static_cast<uint32_t *>(bits) +
@@ -11642,8 +10989,8 @@ void writeUiCheck() {
         int normal = 0;
         int active = 0;
         for (const char *name : kSetiNames) {
-            if (loadIconBitmap(name, false, 16)) ++normal;
-            if (loadIconBitmap(name, true, 16)) ++active;
+            if (g_render.hasIcon(name, false, 16)) ++normal;
+            if (g_render.hasIcon(name, true, 16)) ++active;
         }
         const int normalRef = static_cast<int>(std::size(kSetiNames));
         fwprintf(file, L"icons seti_normal=%d/%d seti_active=%d/%d ok=%d\n", normal, normalRef,
@@ -11989,7 +11336,7 @@ bool closeTab(int index, bool remember) {
 
 std::string lineUtf8(int line);
 void openFile(const std::wstring &path);
-int byteToUtf16(const std::string &utf8, int byteOffset);
+
 
 // Finds an LSP executable on PATH, then in the usual per-user Node locations
 // (npm -g / pnpm / Node's own directory). npm shims are .cmd files, which is why
@@ -12251,26 +11598,6 @@ void applyDiagnostics(const nc::LspEvents &events) {
         g_terminal.setProblems(g_problems);
     }
     InvalidateRect(g_main, nullptr, FALSE);
-}
-
-// Inverse of LspClient::utf16ToByteOffset: how many UTF-16 units precede a byte.
-int byteToUtf16(const std::string &utf8, int byteOffset) {
-    int units = 0;
-    int bytes = 0;
-    while (bytes < byteOffset && bytes < static_cast<int>(utf8.size())) {
-        const unsigned char lead = static_cast<unsigned char>(utf8[bytes]);
-        int length = 1;
-        if ((lead & 0xE0) == 0xC0) {
-            length = 2;
-        } else if ((lead & 0xF0) == 0xE0) {
-            length = 3;
-        } else if ((lead & 0xF8) == 0xF0) {
-            length = 4;
-        }
-        units += (length == 4) ? 2 : 1;
-        bytes += length;
-    }
-    return units;
 }
 
 // Returns the UTF-8 text of a line, used to map LSP character offsets to bytes.
@@ -15873,24 +15200,6 @@ void saveAllDocuments() {
 // VS Code keeps an encoding and a line-ending mode per editor and exposes both
 // from the status bar. Scintilla always stores UTF-8; the conversion helpers are
 // above and these functions drive the file boundary and the pickers.
-
-bool readWholeFile(const std::wstring &path, std::vector<char> *out) {
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER size{};
-    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 ||
-        size.QuadPart > (1LL << 31)) {
-        CloseHandle(file);
-        return false;
-    }
-    out->resize(static_cast<size_t>(size.QuadPart));
-    DWORD read = 0;
-    const BOOL ok = out->empty() ||
-                    ReadFile(file, out->data(), static_cast<DWORD>(out->size()), &read, nullptr);
-    CloseHandle(file);
-    return ok && read == out->size();
-}
 
 // Makes `utf8` the whole document of `tab`, replacing undo history the way a
 // reopen does. The caller owns the encoding/EOL bookkeeping.
@@ -20560,30 +19869,7 @@ void replaceDocumentText(const std::wstring &path, const std::string &text) {
 }
 
 bool writeFileAtomic(const std::wstring &path, const std::string &content, std::wstring &error) {
-    const std::wstring temporary = path + L".nightcode-restore";
-    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        error = L"cannot create " + path;
-        return false;
-    }
-    DWORD written = 0;
-    bool ok = content.empty() ||
-              (WriteFile(file, content.data(), static_cast<DWORD>(content.size()), &written,
-                         nullptr) &&
-               written == content.size());
-    CloseHandle(file);
-    if (!ok) {
-        DeleteFileW(temporary.c_str());
-        error = L"cannot write " + path;
-        return false;
-    }
-    if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(temporary.c_str());
-        error = L"cannot replace " + path;
-        return false;
-    }
-    return true;
+    return nc::shell::writeFileAtomic(path, content, &error);
 }
 
 bool reviewAiEditSet(nc::EditReview &review) {
@@ -25494,13 +24780,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     // which may still be unwinding when static destruction starts.
     g_aiHostPtr = new EditorAiHost();
 
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g_d2dFactory))) return 1;
-    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                   reinterpret_cast<IUnknown **>(&g_dwFactory)))) {
-        return 1;
+    // Determine rendering backend before initializing the shell renderer:
+    // Pure GDI is the default; DirectWrite/Direct2D is opt-in via --directwrite
+    // or NIGHTCODE_DIRECTWRITE=1 (unless NIGHTCODE_GDI=1 forces GDI).
+    {
+        const bool envGdi = std::getenv("NIGHTCODE_GDI") != nullptr;
+        const bool envDw = std::getenv("NIGHTCODE_DIRECTWRITE") != nullptr;
+        bool cliDw = false;
+        if (commandLine && std::wcsstr(commandLine, L"--directwrite") != nullptr) {
+            cliDw = true;
+        }
+        g_useDirectWrite = !envGdi && (cliDw || envDw);
     }
+    g_render.init(g_useDirectWrite ? nc::ShellRenderer::Backend::Direct2D
+                                   : nc::ShellRenderer::Backend::Gdi);
+    g_useDirectWrite = g_render.isDirect2D();
     rebuildTextFormats();
-    startupTrace("d2d-dwrite");
+    startupTrace(g_useDirectWrite ? "renderer-d2d" : "renderer-gdi");
 
     startupTrace("scintilla-registered");
     if (!Scintilla_RegisterClasses(instance)) return 1;
@@ -25671,6 +24967,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoLanguage = true;
                 } else if (arg == L"--chord-check") {
                     g_chordCheck = true;
+                } else if (arg == L"--directwrite") {
+                    // Handled before g_render.init().
                 } else if (arg == L"--demo-empty") {
                     g_demoEmpty = true;
                 } else if (arg == L"--demo-dialog") {
@@ -27277,12 +26575,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
 
     Scintilla_ReleaseResources();
     discardRenderTarget();
-    if (g_fmtUi) g_fmtUi->Release();
-    if (g_fmtUiItalic) g_fmtUiItalic->Release();
-    if (g_fmtUiBold) g_fmtUiBold->Release();
-    if (g_fmtSection) g_fmtSection->Release();
-    if (g_dwFactory) g_dwFactory->Release();
-    if (g_d2dFactory) g_d2dFactory->Release();
+    g_render.shutdown();
     CoUninitialize();
     return result;
 }

@@ -173,7 +173,7 @@ if ($jobs.Count -gt 0) {
 Write-Host "Linking $exe..."
 & $cxx @mode $objects $res $scintillaLib `
     '-municode' '-mwindows' `
-    '-ld2d1' '-ldwrite' '-ldwmapi' '-lcomctl32' '-lgdi32' '-luser32' `
+    '-ldwmapi' '-lcomctl32' '-lgdi32' '-luser32' `
     '-lole32' '-loleaut32' '-luuid' '-lshell32' '-lshlwapi' '-limm32' '-luxtheme' '-lwindowscodecs' '-lmsimg32' '-ladvapi32' '-lwinhttp' `
     '-static' '-o' $exe
 if ($LASTEXITCODE -ne 0) { throw "Link failed ($LASTEXITCODE)" }
